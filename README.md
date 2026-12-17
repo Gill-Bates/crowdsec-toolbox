@@ -9,7 +9,7 @@
   <a href="https://github.com/Gill-Bates/crowdsec-toolbox/releases"><img src="https://img.shields.io/github/v/release/Gill-Bates/crowdsec-toolbox?logo=github&logoColor=white" alt="GitHub Release"></a>
   <a href="https://hub.docker.com/r/giiibates/crowdsec-toolbox"><img src="https://img.shields.io/docker/pulls/giiibates/crowdsec-toolbox?logo=docker&logoColor=white" alt="Docker Pulls"></a>
   <a href="https://hub.docker.com/r/giiibates/crowdsec-toolbox"><img src="https://img.shields.io/badge/Platform-linux%2Famd64%20%7C%20linux%2Farm64-lightgrey?logo=linux&logoColor=white" alt="Supported Platforms"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL%202.0-green" alt="License: MPL-2.0"></a>
 </p>
 
 <p align="center">
@@ -28,12 +28,12 @@ monitor. Each tool is independent, so you can run only the part you need.
 |---|---|---|
 | **What it does** | Turns CrowdSec bans into abuse reports | Exports CrowdSec decisions as time series |
 | 📥 **Source** | CrowdSec Local API (LAPI), direct | CrowdSec Local API (LAPI), direct |
-| 📤 **Output** | X-ARF v4.2.0 email to the responsible abuse contact | InfluxDB 2.x or QuestDB 10.x (line protocol over HTTP) |
+| 📤 **Output** | X-ARF v4.2.0 email to the responsible abuse contact | InfluxDB 2.x or QuestDB 10+ (line protocol over HTTP) |
 | 🌍 **Enrichment** | GeoIP (GeoLite2 City + ASN) | — |
 | 📇 **Contact lookup** | Abusix DNS abuse-contact database | — |
 | 🔁 **Idempotency** | SQLite, at-most-once per `(AlertId, IPAddress)` | Backend-side deduplication, no local state |
 | 🐳 **Runs as** | Docker container (own image), or cron/host script | Docker container, or cron/host script |
-| 📦 **Dependencies** | `httpx`, `dnspython`, `geoip2` | `requests`, `urllib3`, `httpx` |
+| 📦 **Dependencies** | `dnspython`, `gillbates-*` packages | `gillbates-*` packages |
 
 ## Grafana dashboards
 
@@ -62,7 +62,9 @@ for setup, configuration, and operating notes.
 > *CrowdSec Toolbox* is an independent community project. It is not affiliated
 > with, endorsed by, or sponsored by CrowdSec.
 
-This repository is released under the [MIT License](LICENSE).
+This repository is released under the [Mozilla Public License 2.0](LICENSE). The Docker images also contain
+proprietary `gillbates-*` libraries as compiled modules: personal, non-commercial use as part of the
+image is allowed, any commercial use needs prior written permission from the copyright holder.
 
 <br>
 <p align="center">

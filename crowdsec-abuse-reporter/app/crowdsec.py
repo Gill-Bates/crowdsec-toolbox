@@ -8,7 +8,7 @@
 CrowdSec integration module for fetching alerts and decisions.
 
 This module handles:
-- Local API (LAPI) authentication and fetches
+- Binding the shared LAPI client to the settings (fetch, enrichment, failure policy)
 - Decision derivation from active alerts
 - Context extraction and merging
 - Node IP detection
@@ -22,59 +22,28 @@ user-facing logs.
 import ipaddress
 import json
 import logging
-import re
-import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 from typing import Any
 
-import httpx
+from gillbates_crowdsec_lapi_client import (
+    CrowdSecFetchError,
+    CrowdSecIncompleteFetchError,
+    LapiClient,
+    resolve_credentials,
+)
+from gillbates_public_ip import FAMILIES, LogSink, PublicIPDetector, local_address
 
+from .adaptive import LAPI_PROBE_TIMEOUT, detail_limit, lapi_timeout
 from .config import (
-    CROWDSEC_DETAIL_LIMIT,
-    CROWDSEC_FETCH_ALERT_DETAILS,
     CROWDSEC_LAPI_CREDENTIALS_PATH,
     CROWDSEC_LAPI_MACHINE_ID,
     CROWDSEC_LAPI_PASSWORD,
-    CROWDSEC_LAPI_TIMEOUT,
     CROWDSEC_LAPI_URL,
     CROWDSEC_LAPI_VALIDATE_CERTIFICATE,
-    PUBLIC_IP_DETECTION,
-    PUBLIC_IP_TIMEOUT,
+    RUN_INTERVAL_SECONDS,
 )
 
 logger = logging.getLogger(__name__)
-
-
-class CrowdSecFetchError(Exception):
-    """Raised when decisions cannot be fetched or parsed from CrowdSec.
-
-    Distinguishes a real failure (LAPI auth/HTTP error, invalid JSON) from the valid
-    case of CrowdSec simply having no decisions, so callers do not mistake a
-    broken fetch for "nothing to report".
-    """
-
-    def __init__(self, message: str, hint: str | None = None):
-        super().__init__(message)
-        self.hint = hint
-
-
-GOOGLE_DNS_IP = "8.8.8.8"
-IP_DETECTION_TIMEOUT = 5
-DEFAULT_ALERT_FETCH_LIMIT = 10_000
-# Hard ceiling for the escalating alert fetch; bounds memory and response size.
-MAX_ALERT_FETCH_LIMIT = 100_000
-_ALERT_FETCH_LIMIT_FACTOR = 10
-
-# External services that echo back the caller's routable public IP as plain
-# text. Tried in order; the first valid public IP wins. Multiple providers add
-# resilience if one is down or rate-limited.
-PUBLIC_IP_SERVICES = (
-    "https://checkip.amazonaws.com/",
-    "https://api.ipify.org",
-    "https://icanhazip.com",
-)
 
 LAPI_CREDENTIALS_HINT = (
     "Use `docker exec -it <your crowdsec container name> "
@@ -82,62 +51,6 @@ LAPI_CREDENTIALS_HINT = (
     "credentials, then copy `login` to `CROWDSEC_LAPI_MACHINE_ID` and "
     "`password` to `CROWDSEC_LAPI_PASSWORD`."
 )
-
-
-def _read_lapi_credentials_file() -> dict[str, str]:
-    """Read url/login/password from CrowdSec's default credentials file."""
-    path = Path(CROWDSEC_LAPI_CREDENTIALS_PATH)
-    if not path.exists():
-        return {}
-
-    credentials: dict[str, str] = {}
-    try:
-        for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or ":" not in line:
-                continue
-            key, value = line.split(":", 1)
-            key = key.strip()
-            if key not in {"url", "login", "password"}:
-                continue
-            credentials[key] = value.strip().strip('"').strip("'")
-    except OSError as e:
-        raise CrowdSecFetchError(f"Failed to read LAPI credentials file {path}: {e}") from e
-
-    return credentials
-
-
-def _resolve_lapi_credentials() -> dict[str, str]:
-    """Resolve effective LAPI credentials from env vars or CrowdSec defaults."""
-    file_credentials = _read_lapi_credentials_file()
-    return {
-        # An explicit env var wins; otherwise CrowdSec's own credentials file
-        # decides. The built-in default is last so it can never mask a file that
-        # points the watcher at a different LAPI host.
-        "url": (CROWDSEC_LAPI_URL or file_credentials.get("url") or "http://127.0.0.1:8080"),
-        "machine_id": CROWDSEC_LAPI_MACHINE_ID or file_credentials.get("login", ""),
-        "password": CROWDSEC_LAPI_PASSWORD or file_credentials.get("password", ""),
-    }
-
-
-def _get_lapi_base_url() -> str:
-    """Return the normalized Local API base URL including /v1."""
-    base_url = _resolve_lapi_credentials()["url"].rstrip("/")
-    if not base_url:
-        raise CrowdSecFetchError("CROWDSEC_LAPI_URL is empty")
-    if base_url.endswith("/v1"):
-        return base_url
-    return f"{base_url}/v1"
-
-
-def _build_lapi_client() -> httpx.Client:
-    """Create a configured LAPI HTTP client."""
-    return httpx.Client(
-        base_url=_get_lapi_base_url(),
-        timeout=CROWDSEC_LAPI_TIMEOUT,
-        verify=CROWDSEC_LAPI_VALIDATE_CERTIFICATE,
-        headers={"Accept": "application/json"},
-    )
 
 
 def _format_lapi_auth_hint() -> str:
@@ -148,230 +61,51 @@ def _format_lapi_auth_hint() -> str:
     )
 
 
-def _auth_rejected(prefix: str, status_code: int) -> CrowdSecFetchError:
-    """Build the error for a 401/403 answer, with the credentials hint."""
-    label = "Unauthorized" if status_code == 401 else "Forbidden"
-    return CrowdSecFetchError(f"{prefix} with HTTP {status_code} ({label}).", hint=_format_lapi_auth_hint())
+def _build_lapi_client(timeout: float = LAPI_PROBE_TIMEOUT) -> LapiClient:
+    """Create the LAPI client from the reporter's settings and CrowdSec's credentials file."""
+    credentials = resolve_credentials(
+        url=CROWDSEC_LAPI_URL,
+        machine_id=CROWDSEC_LAPI_MACHINE_ID,
+        password=CROWDSEC_LAPI_PASSWORD,
+        credentials_file=CROWDSEC_LAPI_CREDENTIALS_PATH,
+    )
+    return LapiClient(
+        credentials,
+        timeout=timeout,
+        verify=CROWDSEC_LAPI_VALIDATE_CERTIFICATE,
+        auth_hint=_format_lapi_auth_hint(),
+    )
 
 
-_RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
-_LAPI_MAX_ATTEMPTS = 3
-
-
-def _request_with_retry(  # noqa: RET503 the loop always returns or raises
-    client: httpx.Client, method: str, url: str, **kwargs: Any
-) -> httpx.Response:
-    """Issue a LAPI request, retrying transient transport/5xx failures.
-
-    A single short LAPI hiccup must not discard the whole unattended run. Only
-    transport errors and retryable status codes are repeated; 4xx (except 429)
-    is a permanent answer and is raised immediately.
-    """
-    delay = 1.0
-    for attempt in range(1, _LAPI_MAX_ATTEMPTS + 1):
+def _measure_lapi_rtt() -> float:
+    """Return the LAPI login round trip in seconds; a failed login raises like any other LAPI call."""
+    with _build_lapi_client() as probe:
         started = time.monotonic()
-        try:
-            response = client.request(method, url, **kwargs)
-            response.raise_for_status()
-            logger.debug(
-                "LAPI %s %s -> %d in %.2fs, %d bytes",
-                method,
-                url,
-                response.status_code,
-                time.monotonic() - started,
-                len(response.content),
-            )
-            return response
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code not in _RETRY_STATUS_CODES:
-                raise
-            error: httpx.HTTPError = e
-        except httpx.TransportError as e:
-            error = e
-
-        if attempt == _LAPI_MAX_ATTEMPTS:
-            raise error
-
-        logger.warning(
-            "LAPI request %s %s failed (attempt %d/%d), retrying in %.1fs: %s",
-            method,
-            url,
-            attempt,
-            _LAPI_MAX_ATTEMPTS,
-            delay,
-            error,
-        )
-        time.sleep(delay)
-        delay *= 2
-
-
-def _get_lapi_token(client: httpx.Client) -> str:
-    """Authenticate against the LAPI watchers endpoint and return a JWT."""
-    credentials = _resolve_lapi_credentials()
-    machine_id = credentials["machine_id"]
-    password = credentials["password"]
-    if not machine_id or not password:
-        raise CrowdSecFetchError(
-            "CrowdSec LAPI credentials are missing or incomplete. Set "
-            "CROWDSEC_LAPI_MACHINE_ID/CROWDSEC_LAPI_PASSWORD or provide "
-            f"{CROWDSEC_LAPI_CREDENTIALS_PATH}.",
-            hint=_format_lapi_auth_hint(),
-        )
-    try:
-        response = _request_with_retry(
-            client,
-            "POST",
-            "/watchers/login",
-            json={"machine_id": machine_id, "password": password, "scenarios": []},
-        )
-    except httpx.HTTPStatusError as e:
-        # Log the status only — the login response body of this sensitive
-        # endpoint can echo back credential-related diagnostics.
-        status_code = e.response.status_code
-        if status_code in (401, 403):
-            raise _auth_rejected("LAPI authentication failed", status_code) from e
-        raise CrowdSecFetchError(f"LAPI authentication failed with HTTP {status_code}") from e
-    except httpx.HTTPError as e:
-        raise CrowdSecFetchError(f"LAPI authentication failed: {e}") from e
-
-    try:
-        payload = response.json()
-    except ValueError as e:
-        raise CrowdSecFetchError("LAPI authentication returned invalid JSON") from e
-    if not isinstance(payload, dict):
-        raise CrowdSecFetchError("Unexpected LAPI authentication format (expected an object)")
-    token = payload.get("token")
-    if not token:
-        raise CrowdSecFetchError("LAPI authentication response did not contain a token")
-    return token
-
-
-def _alert_has_events(alert: dict[str, Any]) -> bool:
-    """True when an alert already carries event detail (no need to re-fetch)."""
-    events = alert.get("events")
-    return isinstance(events, list) and len(events) > 0
-
-
-def _fetch_lapi_alert_detail(client: httpx.Client, token: str, alert_id: Any) -> dict[str, Any] | None:
-    """Fetch a single alert's full detail (events + enriched source).
-
-    Returns None on any error so the caller can fall back to the summary alert
-    without aborting the whole run.
-    """
-    try:
-        response = client.get(
-            f"/alerts/{alert_id}",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        response.raise_for_status()
-        detail = response.json()
-    except (httpx.HTTPError, ValueError) as e:
-        logger.warning(f"Failed to fetch detail for alert {alert_id}: {e}")
-        return None
-
-    # The detail endpoint returns a single alert object.
-    if isinstance(detail, dict):
-        return detail
-    if isinstance(detail, list) and detail and isinstance(detail[0], dict):
-        return detail[0]
-    return None
-
-
-def _fetch_lapi_alert_page(client: httpx.Client, token: str, limit: int) -> list[dict[str, Any]]:
-    """Fetch active alerts with the given server-side limit and validate the shape."""
-    params = {
-        "has_active_decision": "true",
-        "limit": str(limit),
-    }
-    try:
-        response = _request_with_retry(
-            client,
-            "GET",
-            "/alerts",
-            params=params,
-            headers={"Authorization": f"Bearer {token}"},
-        )
-    except httpx.HTTPStatusError as e:
-        if e.response.status_code in (401, 403):
-            raise _auth_rejected("LAPI alerts fetch failed", e.response.status_code) from e
-        raise CrowdSecFetchError(
-            f"LAPI alerts fetch failed with HTTP {e.response.status_code}: {e.response.text[:300]}"
-        ) from e
-    except httpx.HTTPError as e:
-        raise CrowdSecFetchError(f"LAPI alerts fetch failed: {e}") from e
-
-    try:
-        alerts = response.json()
-    except ValueError as e:
-        raise CrowdSecFetchError("LAPI alerts response was not valid JSON") from e
-
-    if alerts is None:
-        return []
-    if not isinstance(alerts, list):
-        raise CrowdSecFetchError("Unexpected LAPI alerts format (expected a list)")
-    # Every consumer below calls alert.get(...); a non-object entry would
-    # raise AttributeError instead of the handled CrowdSecFetchError.
-    if not all(isinstance(alert, dict) for alert in alerts):
-        raise CrowdSecFetchError("Unexpected LAPI alerts format (list contains non-object entries)")
-    return alerts
+        probe.login()
+        return time.monotonic() - started
 
 
 def _fetch_lapi_alerts() -> list[dict[str, Any]]:
-    """Fetch active alerts from CrowdSec Local API.
+    """Fetch active alerts, enriched with event detail.
 
-    The list endpoint returns summary alerts only; when enabled, each alert is
-    enriched with its full detail (events, usernames, attack patterns, AS/country)
-    via GET /v1/alerts/{id}.
-
-    The LAPI has no client-side offset: it pages internally and returns at most
-    `limit` alerts. A response that fills the limit may be truncated, so the
-    limit is raised stepwise up to MAX_ALERT_FETCH_LIMIT until a response comes
-    back below it, which proves the result set is complete.
+    The request timeout and the cap on detail requests follow the measured login round trip.
+    A fetch that hits the ceiling still yields the alerts retrieved so far: a partial
+    report run beats none. Missing details keep the summary alert.
     """
-    with _build_lapi_client() as client:
-        token = _get_lapi_token(client)
-        limit = DEFAULT_ALERT_FETCH_LIMIT
-        while True:
-            alerts = _fetch_lapi_alert_page(client, token, limit)
-            if len(alerts) < limit:
-                break
-            if limit >= MAX_ALERT_FETCH_LIMIT:
-                logger.warning(
-                    f"LAPI returned {len(alerts)} alerts, the maximum fetch limit; further active alerts "
-                    "may be missing from this run"
-                )
-                break
-            next_limit = min(limit * _ALERT_FETCH_LIMIT_FACTOR, MAX_ALERT_FETCH_LIMIT)
-            logger.info(f"LAPI returned {len(alerts)} alerts, the fetch limit; retrying with limit {next_limit}")
-            limit = next_limit
+    rtt = _measure_lapi_rtt()
+    with _build_lapi_client(lapi_timeout(rtt)) as client:
+        try:
+            alerts = client.fetch_alerts({"has_active_decision": "true"})
+        except CrowdSecIncompleteFetchError as e:
+            logger.warning(f"{e}; further active alerts may be missing from this run")
+            alerts = e.alerts
 
-        if not CROWDSEC_FETCH_ALERT_DETAILS:
-            return alerts
-
-        # Enrich summary alerts with full detail (bounded by CROWDSEC_DETAIL_LIMIT)
-        enriched: list[dict[str, Any]] = []
-        fetched = 0
-        for alert in alerts:
-            alert_id = alert.get("id")
-            needs_detail = alert_id is not None and fetched < CROWDSEC_DETAIL_LIMIT and not _alert_has_events(alert)
-            if needs_detail:
-                detail = _fetch_lapi_alert_detail(client, token, alert_id)
-                fetched += 1
-                enriched.append(detail if detail is not None else alert)
-            else:
-                enriched.append(alert)
-
-        if fetched:
-            logger.debug(f"Fetched full detail for {fetched} alert(s)")
-        return enriched
-
-
-def _is_public_ip(value: str) -> bool:
-    """True if value parses as a globally routable IP (IPv4 or IPv6)."""
-    try:
-        return ipaddress.ip_address(value.strip()).is_global
-    except ValueError:
-        return False
+        enriched = client.fetch_alert_details(alerts, limit=detail_limit(RUN_INTERVAL_SECONDS, rtt))
+        if enriched.failed or enriched.skipped:
+            logger.warning(f"Alert detail missing for {enriched.failed} failed and {enriched.skipped} skipped alert(s)")
+        if enriched.fetched:
+            logger.debug(f"Fetched full detail for {enriched.fetched} alert(s)")
+        return enriched.alerts
 
 
 def _normalize_ip(value: Any) -> str | None:
@@ -395,162 +129,26 @@ def _normalize_ip(value: Any) -> str | None:
     return str(network.network_address)
 
 
-def _get_public_ip_from_http() -> str:
-    """Detect the host's routable public IP via external echo services.
-
-    Tries each service in PUBLIC_IP_SERVICES with a short per-request timeout
-    so a slow or unreachable provider cannot stall startup. Returns the first
-    response that is a valid public IP, or 'unknown' if all fail. This works
-    correctly inside Docker/behind NAT, where local interface detection only
-    sees a private bridge IP.
-    """
-    headers = {"User-Agent": "crowdsec-abuse-reporter/1.0"}
-    for url in PUBLIC_IP_SERVICES:
-        try:
-            resp = httpx.get(
-                url,
-                timeout=PUBLIC_IP_TIMEOUT,
-                headers=headers,
-                follow_redirects=True,
-            )
-            resp.raise_for_status()
-            candidate = resp.text.strip()
-            if _is_public_ip(candidate):
-                logger.info(f"Detected public IP via {url}: {candidate}")
-                return candidate
-            logger.debug(f"{url} returned non-public value: {candidate!r}")
-        except Exception as e:
-            logger.debug(f"Public IP service {url} failed: {e}")
-
-    return "unknown"
-
-
 def get_node_ip() -> str:
+    """Return the reporting identity: the routable public IP, else the local source address, else 'unknown'.
+
+    The local fallback (no public address found) may be a private bridge IP.
     """
-    Detect the reporting identity, preferring the host's routable public IP.
+    sink = LogSink(debug=logger.debug, info=logger.info, warning=logger.warning)
+    found = PublicIPDetector(log=sink).detect_all()
+    for result in (found.ipv4, found.ipv6):
+        if result.address:
+            logger.info(f"Detected public IP: {result.address}")
+            return result.address
+    logger.warning("Public IP detection failed; falling back to local source address (may be a private address)")
 
-    Strategy:
-      1. Query external HTTP services for the real public IP. This is the
-         address that belongs in an abuse report and works behind NAT/Docker.
-      2. Fall back to local interface detection only if public detection is
-         disabled (PUBLIC_IP_DETECTION=false) or every service is unreachable.
-         Note: the fallback may return a private container/bridge IP.
-
-    Returns:
-        Detected IP address or 'unknown' if all methods fail
-    """
-    if PUBLIC_IP_DETECTION:
-        public_ip = _get_public_ip_from_http()
-        if public_ip != "unknown":
-            return public_ip
-        logger.warning("Public IP detection failed; falling back to local interface IP (may be a private address)")
-
-    detection_methods = [
-        _get_ip_from_ipv4_global,
-        _get_ip_from_ipv6_global,
-        _get_ip_from_hostname,
-        _get_ip_from_route,
-    ]
-
-    with ThreadPoolExecutor(max_workers=len(detection_methods)) as executor:
-        future_to_method = {executor.submit(method): method.__name__ for method in detection_methods}
-
-        for future in as_completed(future_to_method):
-            try:
-                ip_address = future.result()
-                if ip_address and ip_address != "unknown":
-                    method_name = future_to_method[future]
-                    logger.info(f"Detected node IP via {method_name}: {ip_address}")
-
-                    # Cancel remaining futures since we found a valid IP.
-                    # Note: This cancels pending futures but cannot abort
-                    # already-running subprocess commands. The timeouts in
-                    # each detection method protect against hanging.
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    return ip_address
-
-            except Exception as e:
-                method_name = future_to_method[future]
-                logger.debug(f"IP detection method {method_name} failed: {e}")
-
-    logger.warning("All IP detection methods failed, using 'unknown'")
+    for family in FAMILIES:
+        try:
+            return local_address(family)
+        except OSError:
+            continue
+    logger.warning("No local source address found, using 'unknown'")
     return "unknown"
-
-
-def _get_ip_from_ipv4_global() -> str:
-    """Extract IPv4 address from global scope interfaces."""
-    success, output = _run_command(["ip", "-o", "-4", "addr", "show", "scope", "global"])
-
-    if success and output:
-        ip_match = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", output)
-        return ip_match.group(1) if ip_match else "unknown"
-    return "unknown"
-
-
-def _get_ip_from_ipv6_global() -> str:
-    """Extract the first IPv6 address from global scope interfaces (best effort)."""
-    success, output = _run_command(["ip", "-o", "-6", "addr", "show", "scope", "global"])
-
-    if success and output:
-        # Matches the hex:colon form only; zone IDs are not handled.
-        ip_match = re.search(r"inet6 ([0-9a-f:]+)", output)
-        return ip_match.group(1) if ip_match else "unknown"
-    return "unknown"
-
-
-def _get_ip_from_hostname() -> str:
-    """Extract IP address from hostname command output."""
-    success, output = _run_command(["hostname", "-I"])
-
-    if success and output:
-        ips = output.strip().split()
-        return ips[0] if ips else "unknown"
-    return "unknown"
-
-
-def _get_ip_from_route() -> str:
-    """Extract source IP from route to external destination."""
-    success, output = _run_command(["ip", "route", "get", GOOGLE_DNS_IP])
-
-    if success and output:
-        ip_match = re.search(r"src (\d+\.\d+\.\d+\.\d+)", output)
-        return ip_match.group(1) if ip_match else "unknown"
-    return "unknown"
-
-
-def _run_command(cmd: list[str]) -> tuple[bool, str | None]:
-    """Run a system command once, bounded by IP_DETECTION_TIMEOUT.
-
-    Returns:
-        (True, stdout) on success, otherwise (False, error message).
-    """
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=IP_DETECTION_TIMEOUT,
-            encoding="utf-8",
-            errors="ignore",  # drop undecodable bytes; output is only regex-parsed
-        )
-    except FileNotFoundError:
-        error_msg = f"Command not found: {cmd[0]}"
-        logger.error(error_msg)
-        return False, error_msg
-    except subprocess.TimeoutExpired:
-        error_msg = f"Command timed out after {IP_DETECTION_TIMEOUT}s: {' '.join(cmd)}"
-        logger.error(error_msg)
-        return False, error_msg
-    except subprocess.CalledProcessError as e:
-        error_msg = f"Command failed with exit code {e.returncode}: {' '.join(cmd)}"
-        logger.error(error_msg)
-        if e.stderr:
-            logger.error(f"stderr: {e.stderr.strip()}")
-        if e.stdout:
-            logger.debug(f"stdout: {e.stdout.strip()}")
-        return False, error_msg
-    return True, result.stdout
 
 
 def check_lapi_health() -> bool:
@@ -564,7 +162,7 @@ def check_lapi_health() -> bool:
     """
     try:
         with _build_lapi_client() as client:
-            _get_lapi_token(client)
+            client.login()
         return True
     except CrowdSecFetchError as e:
         logger.warning("LAPI health check failed: %s", e)

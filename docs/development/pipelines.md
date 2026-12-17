@@ -12,25 +12,39 @@ Every job starts with `.github/scripts/ci_job_setup.py`, which prints the agent
 banner and points `TMPDIR`, `TMP` and `TEMP` at the job temp directory. It installs
 nothing: the private runner IPs appear only when `psutil` is already importable,
 otherwise the banner says so and carries on. All actions
-are pinned to a commit SHA. A pull request run is cancelled by a newer push; a push
-run is not, because a release reads its result.
+are pinned to a commit SHA. A pull request or branch push run is cancelled by a newer
+run for the same ref; the release gate on a tag ref is never cancelled.
 
 ## CI
 
-Six jobs run in parallel; `release.yml` calls the same workflow as its gate.
+`discover` runs first; the other six jobs run in parallel after it. `release.yml` calls the same workflow as its gate.
+
+### `discover` — the tool list
+
+Finds the tools in the file system: every top-level directory with its own
+`pyproject.toml`, except `docs/` (the Zensical toolchain). The result is a JSON list
+(`["crowdsec-abuse-reporter", "crowdsec-metrics-exporter"]`) that the `manifest`,
+`container` and `check` jobs read, so a new tool joins the gate without a workflow
+edit. The detection does not depend on a pytest configuration. The job fails when
+the list is empty or when a tool lacks `docker/Dockerfile` or `docker/entrypoint.sh`.
+
+!!! note "Not derived from this list"
+    `release.yml` (build matrix, version check, smoke-test imports, changelogs) and the
+    root `setup.conf` still name the tools themselves.
 
 ### `check` — Ruff + pytest
 
-Two parallel legs. Both install the `default` and `dev` groups of both tools so ruff
+Two parallel legs. Both install the `default` and `dev` groups of every discovered tool (plus the `gillbates-*` packages of the tools' `[project].dependencies` from the private `python-libraries` repository, authenticated with `RELEASE_TOKEN`) so ruff
 can resolve imports across the whole repository; one runs
 `ruff check --output-format=github` followed by `ruff format --check --diff`, the
-other runs each tool's full pytest suite from its own directory. The abuse
+other runs each tool's full pytest suite from its own directory, one after another in a
+single step. Every tool runs even after a failure, and any failed tool fails the step. The abuse
 reporter's entrypoint tests use temporary paths and stub commands; see
 [Testing](testing.md#entrypoint-validation-tests).
 
 ### `container` — Dockerfiles + entrypoints
 
-Matrixed over both tools:
+Matrixed over the tools from `discover`:
 
 - `bash -n <tool>/docker/entrypoint.sh` parses the script without executing it,
   and `shellcheck` lints it. The entrypoints are bash (per their shebang).
@@ -142,9 +156,9 @@ of the tag:
 
 | Tag | Contents |
 |---|---|
-| `giiibates/crowdsec-toolbox:abuse-reporter-1.0.2` | Immutable version tag |
+| `giiibates/crowdsec-toolbox:abuse-reporter-1.0.2` | Version tag, replaced when the tag is rebuilt |
 | `giiibates/crowdsec-toolbox:abuse-reporter-latest` | Moving pointer |
-| `giiibates/crowdsec-toolbox:metrics-exporter-1.0.2` | Immutable version tag |
+| `giiibates/crowdsec-toolbox:metrics-exporter-1.0.2` | Version tag, replaced when the tag is rebuilt |
 | `giiibates/crowdsec-toolbox:metrics-exporter-latest` | Moving pointer |
 
 !!! warning "There is no bare `latest`"
@@ -167,7 +181,7 @@ reviewable state of the repository.
 
 A tag can be pushed from any commit, so `meta`
 re-establishes what a tag alone cannot prove, and `gate` runs `ci.yml` on the
-tagged commit before any image is built:
+tagged commit in parallel to the build; nothing is published unless both succeeded:
 
 - the run must come from a tag, not a branch — otherwise a manual run could
   republish a version from a different commit and move the `-latest` tags with it
@@ -175,59 +189,75 @@ tagged commit before any image is built:
   misreport its own version through `app/version.py`
 - the tagged commit must be **contained in `main`**, so a tag cut from an
   unreviewed commit cannot publish
-- Docker Hub's existing tags decide whether this is the newest release. An older
-  re-run still republishes its own version tag, but must not drag `-latest`
-  backwards.
+- `-latest` moves only for a stable release with no newer stable release on
+  Docker Hub. An older re-run still republishes its own version tag, but never
+  drags `-latest` backwards.
 
-!!! danger "The newest-release probe is fail-closed"
-    An empty tag listing must not be read as "nothing newer exists" — a 401, 429
-    or 5xx would look identical to a pristine repository and would hand an old
-    re-run permission to move `-latest`. Only a 404 on the first page is
-    tolerated, which is the one case that genuinely has no tags yet.
+!!! danger "Every Docker Hub listing is fail-closed"
+    The newest-release decision and the deletion of older releases read the
+    complete tag listing. A 401, 429, 5xx or an unexpected pagination link fails
+    the job instead of reading as "no tags", which would otherwise let an old
+    re-run move `-latest` or delete the wrong release.
 
 ### Build, verify, publish
 
-`build` is a matrix over tool × architecture (4 jobs) on **native** runners
-rather than QEMU, because these images install apt packages and fetch two
-GeoLite2 databases, all of which emulate poorly. Each job builds and loads one
-architecture image locally, then smoke-tests and scans it before logging in and
-pushing that same image under an architecture-suffixed tag. It records the
-digest reported by the successful push.
+| Job | Runs | Does |
+|---|---|---|
+| `meta` | first | Tag, version and `main` checks above |
+| `gate` | after `meta`, parallel to the build | `ci.yml` on the tagged commit |
+| `registry-snapshot` | after `meta` | Records every digest the existing tags reach (`prune_replaced.py snapshot`); a failure only disables pruning |
+| `build` | after the snapshot; tool × architecture, 4 legs | Builds, smoke-tests, checks the private packages and scans one image, declares its fragment tag `<tool>-<version>-<arch>`, then pushes it and records the push digest |
+| `create-manifest` | when `build` and `gate` succeeded | Checks both tools' indexes with an `imagetools` dry run, writes `<tool>-<version>` for both from the build digests, reads them back, then moves both `<tool>-latest` tags when the release is stable and newest |
+| `cleanup-arch-tags` | always | Deletes exactly the declared fragment tags; 404 is fine, any other answer fails the job and blocks the release |
+| `cleanup-dockerhub-tags` | when both `-latest` tags moved | Deletes older releases (see below) |
+| `release` | when publication and fragment cleanup succeeded and the prune did not fail | Replaces the GitHub Release |
+| `prune-replaced` | last, also after a failed gate once the fragments are gone | Deletes the snapshot digests no tag reaches any more |
 
-Each image is then smoke-tested before it can become part of a manifest: the
+`build` runs on **native** runners rather than QEMU, because these images
+install apt packages and fetch two GeoLite2 databases, all of which emulate
+poorly. Each image is smoke-tested before it can become part of a manifest: the
 runtime imports must resolve inside the image, `pip check` must pass, and the
-entrypoint must be present and executable. That catches a missing entry in the
-`default` dependency group at release time instead of on first container start.
+entrypoint must be present and executable. A further step pipes
+`.github/scripts/check_private_packages.py` into the image and runs it in `tree`
+mode with `--require-stripped` over `site-packages`: every `gillbates-*` package
+must consist of compiled, stripped modules, the re-export `__init__.py` stubs,
+`py.typed` and its license files, and must come from the local wheel of the
+`libs` build stage. A package that ships sources fails the job before the Trivy
+scan and the push.
 
-!!! note "Trivy runs report-only here"
-    Most findings come from the `python:3-slim` base and are not actionable at
-    release time; failing would block a release for something the next base image
-    rebuild fixes. The counts go into the build-job summary, and the JSON report
-    is uploaded as an artifact. `trivy_report.py`
-    still fails the job when a report is unreadable or covers no OS and Python
-    packages. The docs pipeline scans
-    differently — there it *does* block, because those dependencies are pinned by
-    this repository.
+!!! note "The image scan blocks the release"
+    Each image is scanned with Trivy at `CRITICAL,HIGH` (fixed CVEs only) before
+    it is pushed, so a vulnerable image never reaches Docker Hub. A finding fails
+    the job; rebuilding on a fresh base image usually clears it, and an accepted
+    exception goes into `.trivyignore` with a reason. `trivy_report.py` also fails
+    the job when a report is unreadable or covers no OS and Python packages. The
+    JSON report is uploaded as an artifact, also after a failed scan.
 
-`manifest` combines each tool's per-architecture digests under a run-specific
-candidate tag, such as `<tool>-candidate-<run-id>`. It reads the index back from
-Docker Hub and checks every platform and child digest against this run's image
-digests. A mismatch fails before a public version or `-latest` tag is written.
+### Existing images are replaced
 
-`promote` downloads the same digests and verifies both candidate indexes again.
-It then re-reads Docker Hub's complete tag listing and recomputes whether this
-release is newest. For each tool, it adds the public version tag from the
-verified candidate digest and checks that tag; it moves that tool's
-`<tool>-latest` only for a stable, newest release, then checks the result. The
-GitHub Release is created only after promotion succeeds. After successful
-promotion, `cleanup` removes architecture fragments and candidate tags.
+Docker Hub keeps only the newest release:
 
-!!! note "Architecture fragments never count as a release"
-    A failed run leaves its `<tool>-<version>-<arch>` tags behind, because
-    `cleanup` runs only after promotion succeeds. The newest-release check
-    ignores architecture fragments and candidate tags, so an abandoned run
-    cannot block `-latest`. A re-run of the same tag may replace its own version
-    tag after the candidate index passes verification.
+- **A rebuilt version replaces its image.** `create-manifest` writes
+  `<tool>-<version>` from this run's digests whether or not the tag exists, then
+  verifies every platform and child digest of the new index.
+- **`-latest` follows the newest stable release.** It is copied from the
+  verified version index; a prerelease or an older re-run leaves it in place.
+- **Older releases are deleted.** Once `<tool>-<version>` and `<tool>-latest`
+  carry one digest for **both** tools, `cleanup-dockerhub-tags` deletes every
+  older `<tool>-<version>` (stable and prerelease), its `-<arch>` fragments and
+  the `<tool>-candidate-<run>` tags of the former promotion pipeline. Other tags
+  stay. A prerelease, or a newer release on Docker Hub, deletes nothing.
+- **Replaced objects are pruned.** `prune-replaced` deletes every digest from
+  the snapshot that no tag reaches any more, such as the previous index of a
+  rebuilt version and its platform images. A digest still reachable from any tag
+  is never deleted.
+
+The GitHub Release is replaced the same way: every release of the tag, drafts
+included, is deleted, a fresh draft gets the combined notes (both changelogs, a
+Trivy verdict per tool and architecture, the cloc statistics) and the four Trivy
+reports as assets, and it is published only when the asset list matches. It is
+marked as the latest GitHub release only when the `-latest` tags moved. A
+missing or empty Trivy report stops the notes before a release exists.
 
 ### Secrets
 
@@ -238,13 +268,27 @@ available to release jobs as repository or environment secrets.
 | Secret | Used for |
 |---|---|
 | `DOCKERHUB_USERNAME` | Namespace and registry login |
-| `DOCKERHUB_TOKEN` | Docker Hub API tag listing, image pushes, and deletion of temporary architecture and candidate tags during cleanup |
-| `RELEASE_TOKEN` | Creating the GitHub Release |
+| `DOCKERHUB_TOKEN` | Docker Hub API tag listing, image pushes, and deletion of fragment tags, older release tags and replaced untagged objects; needs the Read, Write and Delete permissions |
+| `RELEASE_TOKEN` | Creating the GitHub Release, and read access to the private `Gill-Bates/python-libraries` repository for the `gillbates-*` installs in the `check` job and in the image builds |
 
 !!! note "Why `RELEASE_TOKEN` and not the default token"
     A release created with `GITHUB_TOKEN` does not emit a `release` event, so no
     other workflow could ever react to a publish. Everything else uses the
     default token.
+
+!!! note "`RELEASE_TOKEN` also reads `python-libraries`"
+    Both tools depend on `gillbates-*` packages, git dependencies on the private
+    `Gill-Bates/python-libraries` repository. `ci.yml` (the `check` job, also when called
+    from `release.yml`, which passes the secret explicitly) and the release image builds
+    use `RELEASE_TOKEN` for it: in the CI step through the step environment and a git
+    credential helper, in `docker build` as the BuildKit secret `python_libraries_token`.
+    A fine-grained PAT therefore needs `Contents: read` on `Gill-Bates/python-libraries` in
+    addition to its release permissions (add that repository to its repository access); a
+    classic PAT with `repo` scope already covers it. Pull requests from forks have no
+    access to the secret, so the install step fails there with a "Missing RELEASE_TOKEN
+    secret" message. The `libs` stage of each Dockerfile fails when a pinned tag does not
+    build to a compiled, stripped wheel, so every pinned tag must be a Cython release of
+    `python-libraries`. Every tag pinned in a tool's `[project].dependencies` must therefore exist in `python-libraries`.
 
 ### Cutting a release
 
@@ -253,6 +297,7 @@ available to release jobs as repository or environment secrets.
 3. `git tag v1.0.2 && git push --tags`.
 
 `workflow_dispatch` is for re-runs — select the tag as the ref, not a branch.
+A re-run replaces that version's images and its GitHub Release.
 
 ## The private registry stays manual
 

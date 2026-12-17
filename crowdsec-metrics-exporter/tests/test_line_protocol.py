@@ -7,17 +7,15 @@
 # InfluxDB line protocol escaping, the dedup-key-is-a-tag invariant, record-id and coordinate robustness,
 # and the transport warnings of the InfluxDB path.
 import re
+import ssl
 
+import httpx2
 import pytest
-import requests
+from gillbates_influxdb_client import InfluxDBClient, escape_string_field, escape_tag
 
 import main
 from app import events, influxdb
-from app.influxdb import (
-    escape_influxdb_string_field,
-    escape_influxdb_value,
-    format_influxdb_line_protocol,
-)
+from app.influxdb import format_influxdb_line_protocol, parse_timestamp_ns
 
 ALERT = {
     "ip_address": "203.0.113.7",
@@ -38,13 +36,13 @@ def _tag_keys(line: str) -> set[str]:
 
 
 def test_tag_values_escape_comma_equals_and_space():
-    assert escape_influxdb_value("a,b=c d") == "a\\,b\\=c\\ d"
-    assert escape_influxdb_value("") == ""
+    assert escape_tag("a,b=c d") == "a\\,b\\=c\\ d"
+    assert escape_tag("") == ""
 
 
 def test_string_field_escapes_backslash_before_quote():
-    assert escape_influxdb_string_field('a"b\\') == '"a\\"b\\\\"'
-    assert escape_influxdb_string_field("") == '""'
+    assert escape_string_field('a"b\\') == '"a\\"b\\\\"'
+    assert escape_string_field("") == '""'
 
 
 def test_alert_line_has_escaped_tags_and_utc_nanosecond_timestamp():
@@ -124,10 +122,10 @@ def test_event_dedup_keys_are_tags_not_fields():
 
 
 def test_control_characters_are_replaced_in_tags_and_string_fields():
-    assert escape_influxdb_value("a\r\nb\x00c") == "a\\ \\ b\\ c"
-    assert escape_influxdb_string_field("x\ny\rz") == '"x y z"'
+    assert escape_tag("a\r\nb\x00c") == "a\\ \\ b\\ c"
+    assert escape_string_field("x\ny\rz") == '"x y z"'
     # Tab is valid in both and stays untouched.
-    assert escape_influxdb_value("a\tb") == "a\tb"
+    assert escape_tag("a\tb") == "a\tb"
 
 
 def test_crowdsec_metadata_with_line_breaks_yields_single_lines():
@@ -148,9 +146,19 @@ def test_naive_start_at_is_read_as_utc():
     assert line.endswith(" 1767323045000000000")
 
 
-def test_event_timestamp_prefers_meta_then_alert_start():
-    assert events._event_timestamp_ns({"timestamp": "2026-01-02T03:04:05Z"}, "") == 1767323045000000000
-    assert events._event_timestamp_ns({}, "2026-01-02T03:04:05Z") == 1767323045000000000
+def test_null_meta_value_is_not_exported_as_the_text_none():
+    meta = events._meta_to_dict({"meta": [{"key": "target_user", "value": None}, {"key": "http_path", "value": "/x"}]})
+    assert meta == {"target_user": "", "http_path": "/x"}
+
+
+def test_parse_timestamp_ns_takes_first_parseable_candidate():
+    assert parse_timestamp_ns("2026-01-02T03:04:05Z", "") == 1767323045000000000
+    assert parse_timestamp_ns("", "2026-01-02T03:04:05Z") == 1767323045000000000
+    assert parse_timestamp_ns("bad", None) is None
+    assert parse_timestamp_ns(" 2026-01-02T03:04:05Z ") == 1767323045000000000
+    assert parse_timestamp_ns("2026-01-02T03:04:05.123456Z") == 1767323045123456000
+    # Float arithmetic on purpose: points stored by earlier runs were written with exactly this value.
+    assert parse_timestamp_ns("2026-12-17T18:48:39.987654+00:00") == int(1797533319.987654 * 1e9)
 
 
 def test_event_without_any_timestamp_is_skipped_and_counted():
@@ -236,7 +244,7 @@ def test_alert_with_missing_or_invalid_id_is_skipped_without_substitute_id(run_m
     assert len(sent) == 1
     lines = sent[0].split("\n")
     assert len(lines) == 2
-    assert not any("alert_id=0i" in line for line in lines)
+    assert [re.search(r",alert_id=(\d+) ", line).group(1) for line in lines] == ["1", "7"]
 
 
 @pytest.mark.parametrize("bad_id", [None, "abc", 1.5, True], ids=["missing", "text", "float", "bool"])
@@ -283,7 +291,7 @@ def _influx_main(monkeypatch, *, use_https, validate):
         raise AssertionError("main must not prompt or contact a third party")
 
     monkeypatch.setattr("builtins.input", forbidden)
-    monkeypatch.setattr(requests.Session, "request", forbidden)
+    monkeypatch.setattr(httpx2.Client, "send", forbidden)
     monkeypatch.setattr(main, "METRICS_BACKEND", "influxdb2")
     monkeypatch.setattr(main, "INFLUXDB_USE_HTTPS", use_https)
     monkeypatch.setattr(main, "INFLUXDB_VALIDATE_CERTIFICATE", validate)
@@ -304,15 +312,183 @@ def test_main_on_influxdb_neither_prompts_nor_contacts_a_third_party(monkeypatch
     assert len(sent) == 1
 
 
+def _wire(monkeypatch, handler, *, use_https=True, validate=True):
+    """Route `send_to_influxdb` through an in-memory httpx transport and capture its log output."""
+    logs = []
+    monkeypatch.setattr(influxdb, "INFLUXDB_USE_HTTPS", use_https)
+    monkeypatch.setattr(influxdb, "INFLUXDB_VALIDATE_CERTIFICATE", validate)
+    monkeypatch.setattr(influxdb, "INFLUXDB_TOKEN", "secret-token")
+    monkeypatch.setattr(influxdb, "print_error", lambda message: logs.append(f"error: {message}"))
+    monkeypatch.setattr(
+        influxdb,
+        "InfluxDBClient",
+        lambda config, **kwargs: InfluxDBClient(config, transport=httpx2.MockTransport(handler), **kwargs),
+    )
+    return logs
+
+
+LINE = "h,ip_address=1.2.3.4 alert_id=1 1767323045000000000"
+
+
+def test_send_posts_one_batch_with_token_org_bucket_and_confirms_only_204(monkeypatch):
+    requests_seen = []
+
+    def handler(request):
+        requests_seen.append(request)
+        return httpx2.Response(204)
+
+    _wire(monkeypatch, handler)
+    assert influxdb.send_to_influxdb(LINE + "\n" + LINE) is True
+    (request,) = requests_seen
+    assert request.url.path == "/api/v2/write"
+    assert dict(request.url.params) == {"org": "myOrg", "bucket": "crowdsec", "precision": "ns"}
+    assert request.headers["Authorization"] == "Token secret-token"
+    assert request.content.decode() == LINE + "\n" + LINE + "\n"
+
+
+@pytest.mark.parametrize(
+    ("status", "expect"),
+    [
+        (401, "InfluxDB API error: 401 - denied"),
+        (404, "InfluxDB API error: 404 - denied"),
+        (200, "InfluxDB API error: 200 - denied"),
+        (503, "InfluxDB API error: 503 - denied"),
+    ],
+)
+def test_send_fails_on_every_status_but_204_and_does_not_retry(monkeypatch, status, expect):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx2.Response(status, text="denied")
+
+    logs = _wire(monkeypatch, handler)
+    assert influxdb.send_to_influxdb(LINE) is False
+    assert logs == [f"error: {expect}"]
+    assert len(calls) == 1
+    assert "secret-token" not in logs[0]
+
+
+def test_send_reports_a_connection_failure_without_the_token(monkeypatch):
+    def handler(request):
+        raise httpx2.ConnectError("refused", request=request)
+
+    logs = _wire(monkeypatch, handler)
+    assert influxdb.send_to_influxdb(LINE) is False
+    assert logs[0].startswith("error: Connection error to InfluxDB:")
+    assert "secret-token" not in logs[0]
+
+
+def test_send_reports_a_tls_handshake_failure_as_ssl_error(monkeypatch):
+    def handler(request):
+        raise httpx2.ConnectError("handshake rejected", request=request) from ssl.SSLError("bad certificate")
+
+    logs = _wire(monkeypatch, handler)
+    assert influxdb.send_to_influxdb(LINE) is False
+    assert logs[0].startswith("error: SSL/TLS error:")
+
+
 @pytest.mark.usefixtures("isolated_main")
 def test_tls_handshake_failure_on_the_write_still_exits_1(monkeypatch):
-    class Session:
-        def post(self, *_args, **_kwargs):
-            raise requests.exceptions.SSLError("handshake rejected")
+    def handler(request):
+        raise httpx2.ConnectError("handshake rejected", request=request) from ssl.SSLError("bad certificate")
 
-        def close(self):
-            pass
-
+    _wire(monkeypatch, handler)
     _influx_main(monkeypatch, use_https=True, validate=True)
-    monkeypatch.setattr(influxdb, "create_secure_session", Session)
     assert _influx_run(monkeypatch) == 1
+
+
+def test_https_uses_the_hardened_context_and_keeps_certificate_semantics(monkeypatch):
+    monkeypatch.setattr(influxdb, "INFLUXDB_USE_HTTPS", True)
+    monkeypatch.setattr(influxdb, "INFLUXDB_VALIDATE_CERTIFICATE", True)
+    monkeypatch.setattr(influxdb, "INFLUXDB_TOKEN", "t")
+    context = influxdb._build_config().ssl_context
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert context.maximum_version == ssl.TLSVersion.TLSv1_3
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
+    assert all(c["name"] != "AES128-SHA" for c in context.get_ciphers())
+    monkeypatch.setattr(influxdb, "INFLUXDB_VALIDATE_CERTIFICATE", False)
+    assert influxdb._build_config().ssl_context.verify_mode == ssl.CERT_NONE
+
+
+def test_send_without_a_token_fails_before_any_request(monkeypatch):
+    calls = []
+    logs = _wire(monkeypatch, lambda request: calls.append(request) or httpx2.Response(204))
+    monkeypatch.setattr(influxdb, "INFLUXDB_TOKEN", "")
+    assert influxdb.send_to_influxdb(LINE) is False
+    assert logs == ["error: Invalid InfluxDB write configuration: InfluxDB 2.x requires token"]
+    assert calls == []
+
+
+@pytest.mark.parametrize(("use_https", "validate"), [(False, True), (True, False)])
+def test_insecure_transport_stays_a_warning_not_a_config_error(monkeypatch, use_https, validate):
+    # The package would reject these settings by default; the exporter opts in and only warns.
+    monkeypatch.setattr(influxdb, "INFLUXDB_URL", "influx.example.org")
+    monkeypatch.setattr(influxdb, "INFLUXDB_USE_HTTPS", use_https)
+    monkeypatch.setattr(influxdb, "INFLUXDB_VALIDATE_CERTIFICATE", validate)
+    monkeypatch.setattr(influxdb, "INFLUXDB_TOKEN", "t")
+    assert influxdb._build_config().allow_insecure is True
+
+
+@pytest.mark.parametrize("value", ["a\\", "a\\ b", "a\\,b"])
+def test_backslash_before_a_separator_skips_the_alert_instead_of_poisoning_the_batch(value):
+    assert format_influxdb_line_protocol({**ALERT, "scenario": value}, "h") is None
+
+
+def test_backslash_before_a_separator_skips_the_event_and_counts_it():
+    alert = {
+        "id": 1,
+        "start_at": "2026-01-02T03:04:05Z",
+        "events": [{"meta": [{"key": "target_user", "value": "x\\"}]}],
+    }
+    lines, skipped = events.build_event_lines([alert], "m", host="h")
+    assert (lines, skipped) == ([], 1)
+
+
+@pytest.mark.parametrize("value", ["2300-01-01T00:00:00Z", "0001-01-01T00:00:00Z", "2262-04-12T00:00:00Z"])
+def test_timestamp_outside_the_int64_nanosecond_range_is_rejected(value):
+    assert parse_timestamp_ns(value) is None
+    assert parse_timestamp_ns(value, "2026-01-02T03:04:05Z") == 1767323045000000000
+
+
+def test_timestamp_inside_the_int64_nanosecond_range_is_kept():
+    assert parse_timestamp_ns("1970-01-01T00:00:00Z") == 0
+    assert parse_timestamp_ns("2200-01-01T00:00:00Z") == int(7258118400 * 1e9)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(10**400, None), (0, 0.0), (True, None), ("nan", None), (float("inf"), None)]
+)
+def test_coordinate_handles_overflow_and_invalid_values(value, expected):
+    assert influxdb._coordinate(value, 90.0) == expected
+
+
+@pytest.mark.parametrize("meta", [123, True, {}, "", "abc"])
+def test_event_with_non_list_meta_is_skipped_and_later_events_are_kept(meta):
+    good = {"meta": [{"key": "timestamp", "value": "2026-01-02T03:04:05Z"}]}
+    alerts = [{"id": 1, "start_at": "2026-01-02T03:04:05Z", "scenario": "a/b", "events": [{"meta": meta}, good]}]
+    lines, skipped = events.build_event_lines(alerts, "m", host="h")
+    assert (len(lines), skipped) == (1, 1)
+
+
+@pytest.mark.parametrize("meta", [None, []])
+def test_missing_null_or_empty_meta_is_not_an_error(meta):
+    assert events._meta_to_dict({"meta": meta}) == {}
+    assert events._meta_to_dict({}) == {}
+
+
+@pytest.mark.parametrize("bad_events", [False, 0, {}, "", 5])
+def test_non_list_events_of_any_falsiness_are_skipped_and_counted(bad_events):
+    alerts = [
+        {"id": 1, "start_at": "2026-01-02T03:04:05Z", "scenario": "a/b", "events": bad_events},
+        {"id": 2, "start_at": "2026-01-02T03:04:05Z", "scenario": "a/b", "events": [{"meta": []}]},
+    ]
+    lines, skipped = events.build_event_lines(alerts, "m", host="h")
+    assert (len(lines), skipped) == (1, 1)
+
+
+@pytest.mark.parametrize("missing", [None, []])
+def test_alert_without_events_is_not_skipped(missing):
+    alerts = [{"id": 1, "start_at": "2026-01-02T03:04:05Z", "scenario": "a/b", "events": missing}]
+    assert events.build_event_lines(alerts, "m", host="h") == ([], 0)

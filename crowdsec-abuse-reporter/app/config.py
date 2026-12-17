@@ -4,13 +4,17 @@
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 #
 
-import math
+import ipaddress
 import os
 import re
-import sys
-from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import NoReturn
+
+from gillbates_questdb_client import DownsamplingProfile, parse_ttl, ttl_days
+from gillbates_smtp_client import EMAIL_REGEX
+
+from app.adaptive import Endpoint, autowhitelist_interval, parse_endpoint, retention_days, run_interval_seconds
+from app.logger import print_error, print_warning
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 SETTINGS_PATH = Path(os.getenv("SETTINGS_PATH", str(BASE_DIR / "settings.env")))
@@ -42,8 +46,10 @@ def _parse_env_line(line: str) -> tuple[str, str] | None:
         return None
 
     value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        value = value[1:-1]
+    # A quoted value may be followed by whitespace and a '#' comment; a '#' inside the quotes is data.
+    quoted = re.fullmatch(r"([\"'])(.*?)\1(?:\s+#.*)?", value)
+    if quoted:
+        value = quoted.group(2)
     else:
         # Unquoted values: dotenv semantics treat whitespace followed by '#'
         # as the start of an inline comment. A '#' directly abutting the
@@ -79,49 +85,42 @@ def load_settings_env(path: Path, *, override: bool) -> None:
 load_settings_env(SETTINGS_PATH, override=False)
 
 
-def _config_line(level: str, message: str) -> str:
-    """Format a config message in the log layout without importing the logger."""
-    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    return f"{now} | {level:<8} | crowdsec_abuse | {message}"
-
-
 def _log_config_warning(message: str) -> None:
-    """Print a config warning to stderr."""
-    print(_config_line("WARNING", f"Config Warning: {message}"), file=sys.stderr)
+    """Report a config warning on stderr in the shared log layout."""
+    print_warning(f"Config Warning: {message}")
 
 
-def _fail_clean(message: str) -> None:
+def _fail_clean(message: str) -> NoReturn:
     """Print an actionable config error and exit without a Python traceback."""
-    print(_config_line("ERROR", f"Config Error: {message}"), file=sys.stderr)
+    print_error(f"Config Error: {message}")
     raise SystemExit(1)
+
+
+# Former operator settings whose value is now derived at runtime; a leftover value is reported, not used.
+_DERIVED_SETTINGS = {
+    "CROWDSEC_LAPI_TIMEOUT": "derived from the measured LAPI login round trip",
+    "CROWDSEC_FETCH_ALERT_DETAILS": "details are always fetched, capped from the run interval and LAPI latency",
+    "CROWDSEC_DETAIL_LIMIT": "derived from the run interval and the measured LAPI round trip",
+    "PUBLIC_IP_DETECTION": "detection always runs and falls back to the local address when it finds nothing",
+    "SLEEP_BETWEEN_MAILS": "mail pacing is derived from the observed SMTP latency and server pushback",
+    "MAIL_CHUNK_SIZE": "mail pacing is derived from the observed SMTP latency and server pushback",
+    "SLEEP_BETWEEN_CHUNKS": "mail pacing is derived from the observed SMTP latency and server pushback",
+    "AUTOWHITELIST_INTERVAL": "derived from the run interval",
+    "PENDING_REAP_MINUTES": "derived from the worst-case duration of one send",
+}
+
+
+def _warn_derived_settings() -> None:
+    """Warn once per leftover variable that no longer has an effect."""
+    for name, reason in _DERIVED_SETTINGS.items():
+        if os.environ.get(name, "").strip():
+            _log_config_warning(f"{name} is ignored: {reason}")
 
 
 def _reject_control_chars(name: str, value: str) -> None:
     """Fail startup when a credential holds CR/LF/NUL, which cannot appear in a header or AUTH string."""
     if any(ch in value for ch in "\r\n\x00"):
         _fail_clean(f"{name} contains invalid control characters (CR/LF/NUL)")
-
-
-def _get_float_env(name: str, default: float, *, minimum: float = 0.0) -> float:
-    """Read a float env var with validation and fallback logging."""
-    try:
-        value = float(os.getenv(name, str(default)).strip())
-    except ValueError:
-        _log_config_warning(f"Invalid {name}, using default {default}")
-        return default
-
-    # float() accepts 'nan'/'inf'/'-inf'. NaN and +inf slip past the minimum
-    # check below (NaN compares False; +inf is never < minimum) and would yield
-    # an unbounded/undefined timeout or delay, so reject non-finite values.
-    if not math.isfinite(value):
-        _log_config_warning(f"Invalid {name} (not finite), using default {default}")
-        return default
-
-    if value < minimum:
-        _log_config_warning(f"{name} below {minimum}, using default {default}")
-        return default
-
-    return value
 
 
 def _get_int_env(name: str, default: int, *, minimum: int = 0) -> int:
@@ -180,13 +179,8 @@ _reject_control_chars("SMTP_PASSWORD", SMTP_PASSWORD)
 
 HOSTNAME_OVERRIDE = os.getenv("HOSTNAME_OVERRIDE", "")
 
-# Reporting identity autodetection. When HOSTNAME_OVERRIDE is empty, the tool
-# detects the host's routable public IP by querying an external service. This
-# yields the correct WAN address even inside Docker/behind NAT, instead of a
-# useless private bridge IP. Set PUBLIC_IP_DETECTION=false to fall back to
-# local interface detection (which may report a private IP).
-PUBLIC_IP_DETECTION = _get_bool_env("PUBLIC_IP_DETECTION", True)
-PUBLIC_IP_TIMEOUT = _get_float_env("PUBLIC_IP_TIMEOUT", 5.0, minimum=0.5)
+# Reporting identity: when HOSTNAME_OVERRIDE is empty, the routable public IP is detected (correct
+# behind NAT and in Docker); only a failed detection falls back to the local, possibly private address.
 
 SENDER_NAME = os.getenv("SENDER_NAME", "")
 BCC = [a.strip() for a in os.getenv("BCC", "").split(",") if a.strip()]
@@ -201,9 +195,36 @@ _invalid_whitelist = [entry for entry in _raw_whitelist if not normalize_asn(ent
 if _invalid_whitelist:
     _fail_clean(f"WHITELISTED_ASN contains invalid entries: {', '.join(_invalid_whitelist)}")
 WHITELISTED_ASN = frozenset(normalize_asn(entry) for entry in _raw_whitelist)
+# Adds the ASN of the host's own public IP to the whitelist at runtime (app/autowhitelist.py).
+AUTOWHITELIST = _get_bool_env("AUTOWHITELIST", True)
+RUN_INTERVAL_SECONDS = run_interval_seconds(os.environ)
+AUTOWHITELIST_INTERVAL = autowhitelist_interval(RUN_INTERVAL_SECONDS)
+
+
+def _parse_networks(name: str, raw: str) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Parse a comma-separated list of IPs and CIDR ranges; a typo stops startup.
+
+    A silently dropped entry would leave an own host reportable, so the list is strict.
+    """
+    networks = []
+    invalid = []
+    for entry in (part.strip() for part in raw.split(",")):
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            invalid.append(entry)
+    if invalid:
+        _fail_clean(f"{name} contains invalid entries: {', '.join(invalid)}")
+    return tuple(networks)
+
+
+# Own hosts and networks that must NEVER be reported; an alert about them is a false positive.
+WHITELISTED_NETWORKS = _parse_networks("WHITELISTED_NETWORKS", os.getenv("WHITELISTED_NETWORKS", ""))
 
 # Left empty when unset so the CrowdSec credentials file can supply the URL.
-# A default here would always win over the file (see _resolve_lapi_credentials).
+# A default here would always win over the file (see resolve_credentials in gillbates-crowdsec-lapi-client).
 CROWDSEC_LAPI_URL = os.getenv("CROWDSEC_LAPI_URL", "").strip()
 CROWDSEC_LAPI_MACHINE_ID = os.getenv("CROWDSEC_LAPI_MACHINE_ID", "").strip()
 # Not stripped, for the same reason as SMTP_PASSWORD: a generated credential may
@@ -215,14 +236,6 @@ CROWDSEC_LAPI_CREDENTIALS_PATH = os.getenv(
     "CROWDSEC_LAPI_CREDENTIALS_PATH", "/etc/crowdsec/local_api_credentials.yaml"
 ).strip()
 CROWDSEC_LAPI_VALIDATE_CERTIFICATE = _get_bool_env("CROWDSEC_LAPI_VALIDATE_CERTIFICATE", True)
-CROWDSEC_LAPI_TIMEOUT = _get_float_env("CROWDSEC_LAPI_TIMEOUT", 30.0, minimum=1.0)
-
-# The LAPI alert *list* endpoint returns summary alerts without events/enrichment.
-# Fetch each alert's full detail (GET /v1/alerts/{id}) so reports can include the
-# usernames, attack patterns, AS/country and event counts CrowdSec captured.
-CROWDSEC_FETCH_ALERT_DETAILS = _get_bool_env("CROWDSEC_FETCH_ALERT_DETAILS", True)
-# Safety cap on per-run detail fetches (one HTTP request each).
-CROWDSEC_DETAIL_LIMIT = _get_int_env("CROWDSEC_DETAIL_LIMIT", 500, minimum=0)
 
 SMTP_SERVER = os.getenv("SMTP_SERVER", "smtp.example.com")
 
@@ -236,28 +249,13 @@ def _get_port_env(name: str, default: int) -> int:
 
 
 SMTP_PORT = _get_port_env("SMTP_PORT", 587)
-SMTP_USE_TLS = _get_bool_env("SMTP_USE_TLS", True)
 SMTP_VALIDATE_CERTIFICATE = _get_bool_env("SMTP_VALIDATE_CERTIFICATE", True)
 SMTP_USERNAME = os.getenv("SMTP_USERNAME", "")
 SMTP_SENDER = os.getenv("SMTP_SENDER", "abuse-reporter@example.com").strip()
-# Same shape as app.abuse.EMAIL_REGEX (not importable here: abuse imports config). It is the
+# The address rule of the SMTP client (``EMAIL_REGEX``). SMTP_SENDER is the
 # envelope sender and feeds the X-ARF reporter contact/domain, so "Name <addr>" is not valid.
-if not re.fullmatch(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", SMTP_SENDER):
+if not EMAIL_REGEX.fullmatch(SMTP_SENDER):
     _fail_clean(f"SMTP_SENDER must be a plain e-mail address (user@domain.tld), got {SMTP_SENDER!r}")
-
-SLEEP_BETWEEN_MAILS = _get_int_env("SLEEP_BETWEEN_MAILS", 0)
-
-# Chunked sending: process at most MAIL_CHUNK_SIZE mails, then pause
-# SLEEP_BETWEEN_CHUNKS seconds before the next chunk. MAIL_CHUNK_SIZE=0 disables
-# chunking (single continuous pass).
-MAIL_CHUNK_SIZE = _get_int_env("MAIL_CHUNK_SIZE", 0)
-SLEEP_BETWEEN_CHUNKS = _get_int_env("SLEEP_BETWEEN_CHUNKS", 0)
-
-ABUSIX_TIMEOUT = _get_float_env("ABUSIX_TIMEOUT", 3.0, minimum=0.1)
-
-# Total DNS budget per abuse-contact lookup (across retries/nameservers). Keeps
-# a slow or unreachable resolver from hanging the whole run.
-ABUSIX_DNS_LIFETIME = _get_float_env("ABUSIX_DNS_LIFETIME", max(ABUSIX_TIMEOUT, 5.0), minimum=0.1)
 
 DATA_DIR = BASE_DIR / "data"
 
@@ -267,23 +265,10 @@ DATA_DIR = BASE_DIR / "data"
 # in place when a newer release exists. Direct host runs keep them under data/.
 GEOIP_DIR = Path(os.getenv("GEOIP_DIR", "").strip() or (DATA_DIR / "geolite2"))
 
-# Records in abuse_alerts older than this are deleted at startup. The
-# abuse_contacts_cache uses 2× the same value. Set to 0 to disable cleanup.
-DB_RETENTION_DAYS = _get_int_env("DB_RETENTION_DAYS", 365, minimum=0)
-
-# Rows stuck in 'pending' (a send was claimed but never finalized — e.g. a crash
-# or kill mid-send) have an unknown SMTP outcome. At each startup, any pending row
-# older than this many minutes is moved to the terminal 'unknown_send_state' and
-# never retried (at-most-once delivery). Must comfortably exceed a single
-# alert's send time. Set to 0 to disable.
-PENDING_REAP_MINUTES = _get_int_env("PENDING_REAP_MINUTES", 60, minimum=0)
-
 # Logging verbosity for the stdlib logger (crowdsec.py, reportbody.py, …).
 # DEBUG surfaces decision/alert key matching and IP detection traces.
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip() or "INFO"
 
-# Cap on alerts handled per run. 0 disables the cap.
-MAX_ALERTS_PER_RUN = _get_int_env("MAX_ALERTS_PER_RUN", 0)
 
 # Optional time-series export of report outcomes, same variable names as
 # crowdsec-metrics-exporter. "none" (default) keeps the full audit trail in
@@ -297,9 +282,36 @@ if METRICS_BACKEND not in {"none", "influxdb2", "questdb"}:
 METRICS_ENABLED = METRICS_BACKEND != "none"
 METRICS_ONLY = _get_bool_env("METRICS_ONLY", False)
 
-INFLUXDB_URL = os.getenv("INFLUXDB_URL", "localhost").strip()
-INFLUXDB_PORT = _get_port_env("INFLUXDB_PORT", 443)
-INFLUXDB_USE_HTTPS = _get_bool_env("INFLUXDB_USE_HTTPS", True)
+
+def _backend_endpoint(
+    name: str, default_host: str, *, default_https: bool, http_port: int, https_port: int
+) -> Endpoint:
+    """Derive host, port and scheme from `<name>_URL`; leftover legacy variables only fill what it leaves open."""
+    raw = os.getenv(f"{name}_URL", "").strip() or default_host
+    legacy_port = os.getenv(f"{name}_PORT", "").strip()
+    legacy_https = os.getenv(f"{name}_USE_HTTPS", "").strip()
+    if legacy_port or legacy_https:
+        _log_config_warning(
+            f"{name}_PORT and {name}_USE_HTTPS are deprecated: put scheme and port into {name}_URL "
+            f"(e.g. https://host:{https_port}); a leftover value only applies while the URL leaves it open"
+        )
+    try:
+        return parse_endpoint(
+            raw,
+            default_https=default_https,
+            http_port=http_port,
+            https_port=https_port,
+            legacy_port=int(legacy_port) if legacy_port.isdigit() else None,
+            legacy_https=legacy_https.lower() in {"1", "true", "yes", "on"} if legacy_https else None,
+        )
+    except ValueError as e:
+        _fail_clean(f"{name}_URL {raw!r} is invalid: {e}")
+
+
+_INFLUXDB_ENDPOINT = _backend_endpoint("INFLUXDB", "localhost", default_https=True, http_port=8086, https_port=443)
+INFLUXDB_URL = _INFLUXDB_ENDPOINT.host
+INFLUXDB_PORT = _INFLUXDB_ENDPOINT.port
+INFLUXDB_USE_HTTPS = _INFLUXDB_ENDPOINT.https
 INFLUXDB_VALIDATE_CERTIFICATE = _get_bool_env("INFLUXDB_VALIDATE_CERTIFICATE", True)
 INFLUXDB_ORGANIZATION = os.getenv("INFLUXDB_ORGANIZATION", "myOrg").strip()
 INFLUXDB_BUCKET = os.getenv("INFLUXDB_BUCKET", "crowdsec").strip()
@@ -307,78 +319,41 @@ INFLUXDB_TOKEN = os.getenv("INFLUXDB_TOKEN", "")
 if METRICS_BACKEND == "influxdb2" and not INFLUXDB_TOKEN:
     _fail_clean("METRICS_BACKEND=influxdb2 requires INFLUXDB_TOKEN")
 
-QUESTDB_URL = os.getenv("QUESTDB_URL", "localhost").strip()
-QUESTDB_PORT = _get_port_env("QUESTDB_PORT", 9000)
-QUESTDB_USE_HTTPS = _get_bool_env("QUESTDB_USE_HTTPS", False)
+_QUESTDB_ENDPOINT = _backend_endpoint("QUESTDB", "localhost", default_https=False, http_port=9000, https_port=443)
+QUESTDB_URL = _QUESTDB_ENDPOINT.host
+QUESTDB_PORT = _QUESTDB_ENDPOINT.port
+QUESTDB_USE_HTTPS = _QUESTDB_ENDPOINT.https
 QUESTDB_VALIDATE_CERTIFICATE = _get_bool_env("QUESTDB_VALIDATE_CERTIFICATE", True)
 QUESTDB_TABLE = os.getenv("QUESTDB_TABLE", "crowdsec-abuse").strip() or "crowdsec-abuse"
 QUESTDB_TOKEN = os.getenv("QUESTDB_TOKEN", "")
 QUESTDB_USERNAME = os.getenv("QUESTDB_USERNAME", "")
 QUESTDB_PASSWORD = os.getenv("QUESTDB_PASSWORD", "")
 
-_TTL_UNITS = {"h": "HOURS", "d": "DAYS", "w": "WEEKS", "M": "MONTHS", "y": "YEARS"}
-# Months and years are approximated; the day count only compares a profile's raw
-# window against the configured total retention, never computes a boundary.
-_TTL_UNIT_HOURS = {"h": 1, "d": 24, "w": 24 * 7, "M": 24 * 30, "y": 24 * 365}
-
-
-def _split_questdb_ttl(raw: str) -> tuple[int, str] | None:
-    """Split '365d' into (365, 'd'), or None when the TTL is disabled."""
-    value = raw.strip()
-    if value in {"", "0"}:
-        return None
-    match = re.fullmatch(r"([0-9]+)\s*([hdwMy])", value)
-    if not match:
-        raise ValueError(f"QUESTDB_TTL must look like 365d, 12w, 6M, 1y or 48h, got {raw!r}")
-    amount = int(match.group(1))
-    if amount == 0:
-        return None
-    return amount, match.group(2)
-
-
-def parse_questdb_ttl(raw: str) -> str | None:
-    """Turn '365d' / '12w' / '1y' / '48h' / '6M' into QuestDB's 'TTL' clause
-    value (e.g. '365 DAYS'). '', '0' or '0d' disable the TTL (None).
-    Raises ValueError on anything else."""
-    parsed = _split_questdb_ttl(raw)
-    if parsed is None:
-        return None
-    amount, unit = parsed
-    return f"{amount} {_TTL_UNITS[unit]}"
-
-
-def questdb_ttl_days(raw: str) -> int | None:
-    """Whole days covered by a QuestDB TTL string, or None when it is disabled."""
-    parsed = _split_questdb_ttl(raw)
-    if parsed is None:
-        return None
-    amount, unit = parsed
-    return amount * _TTL_UNIT_HOURS[unit] // 24
-
-
 # Total retention, set as TTL on the QuestDB table (and on the rollup view when
 # downsampling is on) after each write. Default 365d; "0" lifts the TTLs.
 _QUESTDB_TTL_RAW = os.getenv("QUESTDB_TTL", "365d")
 try:
-    QUESTDB_TTL = parse_questdb_ttl(_QUESTDB_TTL_RAW)
-    QUESTDB_TTL_DAYS = questdb_ttl_days(_QUESTDB_TTL_RAW)
+    QUESTDB_TTL = parse_ttl(_QUESTDB_TTL_RAW)
+    QUESTDB_TTL_DAYS = ttl_days(_QUESTDB_TTL_RAW)
 except ValueError as _e:
     _fail_clean(str(_e))
 
 
+# Row retention follows the QuestDB TTL when no explicit value is set; 0 disables cleanup.
+_RETENTION_RAW = os.getenv("DB_RETENTION_DAYS", "").strip()
+_RETENTION_CONFIGURED = _get_int_env("DB_RETENTION_DAYS", -1, minimum=0) if _RETENTION_RAW else -1
+DB_RETENTION_DAYS = retention_days(
+    None if _RETENTION_CONFIGURED < 0 else _RETENTION_CONFIGURED,
+    QUESTDB_TTL_DAYS if METRICS_BACKEND == "questdb" else None,
+)
+
 # QuestDB downsampling: same profiles as crowdsec-metrics-exporter. A profile
 # keeps full-resolution rows for a short window and the long-term history in a
 # materialized rollup view, which then carries QUESTDB_TTL.
-@dataclass(frozen=True)
-class QuestDBDownsamplingProfile:
-    raw_retention_days: int
-    rollup_interval: str
-
-
-QUESTDB_DOWNSAMPLING_PROFILES: dict[str, QuestDBDownsamplingProfile] = {
-    "low": QuestDBDownsamplingProfile(raw_retention_days=90, rollup_interval="1h"),
-    "medium": QuestDBDownsamplingProfile(raw_retention_days=30, rollup_interval="1h"),
-    "high": QuestDBDownsamplingProfile(raw_retention_days=7, rollup_interval="6h"),
+QUESTDB_DOWNSAMPLING_PROFILES: dict[str, DownsamplingProfile] = {
+    "low": DownsamplingProfile(raw_retention_days=90, rollup_interval="1h"),
+    "medium": DownsamplingProfile(raw_retention_days=30, rollup_interval="1h"),
+    "high": DownsamplingProfile(raw_retention_days=7, rollup_interval="6h"),
 }
 # Bumping this changes the rollup view name, so a definition change is additive.
 QUESTDB_DOWNSAMPLING_SCHEMA_VERSION = 1
@@ -399,23 +374,4 @@ for _name, _secret in (
 ):
     _reject_control_chars(_name, _secret)
 
-REQUEST_TIMEOUT = _get_float_env("REQUEST_TIMEOUT", 30.0, minimum=1.0)
-
-# Retries for a single metrics write, on top of the durable outbox below. Cheap
-# insurance against a DNS blip or a one-off connection reset: a transient
-# failure is resolved inside the run instead of deferring the points to the next
-# one. Attempts are spaced by METRICS_RETRY_BACKOFF * 2**n seconds.
-METRICS_WRITE_RETRIES = _get_int_env("METRICS_WRITE_RETRIES", 2, minimum=0)
-METRICS_RETRY_BACKOFF = _get_float_env("METRICS_RETRY_BACKOFF", 1.0, minimum=0.0)
-
-# Durable spool for report points that the backend has not accepted yet. A point
-# is written here before any network call and removed only once the backend
-# acknowledged it, so a backend outage defers the points to the next run instead
-# of losing them. Replay is safe because it is exactly idempotent: the timestamp
-# is baked into the line, and DEDUP_KEYS / InfluxDB's own series+timestamp rule
-# collapse a repeated point onto the same row.
-#
-# The bounds exist so a long outage cannot grow the database without limit.
-# Oldest rows are dropped first, as they are the least useful.
-METRICS_OUTBOX_MAX_ROWS = _get_int_env("METRICS_OUTBOX_MAX_ROWS", 50000, minimum=0)
-METRICS_OUTBOX_MAX_AGE_DAYS = _get_int_env("METRICS_OUTBOX_MAX_AGE_DAYS", 30, minimum=0)
+_warn_derived_settings()

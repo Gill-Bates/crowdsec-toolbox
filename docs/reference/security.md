@@ -112,8 +112,13 @@ a `*.db` file or `.git/` to the daemon.
 
 Secrets are never hardcoded and never logged. The abuse reporter redacts
 sensitive values, including `Name: value` header lines in lists and multi-line
-strings, when rendering report bodies and the X-ARF attachment, and `app/logger.py` sanitises
+strings, sensitive query parameters and the user information of URLs, when
+rendering report bodies and the X-ARF attachment, and `app/logger.py` sanitises
 control characters out of log lines.
+
+CrowdSec's `local_api_credentials.yaml` is read for the top-level `url`, `login` and
+`password` keys only: indented (nested) keys are ignored and only one matching pair of outer
+quotes is removed from a value.
 
 ## Network exposure
 
@@ -124,7 +129,7 @@ reach:
 | Destination | Tool | Notes |
 |---|---|---|
 | CrowdSec LAPI | both | `CROWDSEC_LAPI_VALIDATE_CERTIFICATE` controls certificate verification |
-| SMTP server | abuse reporter | Authentication requires TLS |
+| SMTP server | abuse reporter | TLS (STARTTLS) is always used |
 | Abusix DNS zone | abuse reporter | System resolver only, no public fallback |
 | InfluxDB / QuestDB | both, when enabled | TLS verification per `*_VALIDATE_CERTIFICATE` |
 
@@ -136,8 +141,9 @@ Every outbound HTTP, DNS and SMTP call carries an explicit timeout.
     performs the handshake and fails the run when it is rejected.
 
 !!! note "The InfluxDB TLS hardening is load-bearing"
-    Do not port the exporter's `TLS12Adapter` to httpx; see
-    [Transport](metrics-backends.md#transport).
+    The InfluxDB write passes a hardened TLS context (TLS 1.2 to 1.3, configured
+    ciphers) to the `gillbates-influxdb-client`; keep it when changing the
+    transport. See [Transport](metrics-backends.md#transport).
 
 ## Data sensitivity
 

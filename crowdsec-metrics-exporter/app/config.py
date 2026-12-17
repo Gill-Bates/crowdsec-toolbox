@@ -9,20 +9,29 @@ Configuration for the CrowdSec metrics exporter.
 Reads settings.env and the process environment into module-level constants, with defaults.
 """
 
-import math
+import ipaddress
 import os
 import re
-import time
-from dataclasses import dataclass
 from pathlib import Path
+
+from gillbates_questdb_client import DownsamplingProfile, parse_ttl, ttl_days
+
+from .boot_log import LOG, LOG_SOURCE
+from .derived import (
+    events_window,
+    lapi_timeouts,
+    schedule_interval_seconds,
+    split_endpoint,
+    timeout_cap_seconds,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 def _exit(message: str) -> SystemExit:
-    """Build the exit for a config error as a log-format line (the logger imports this module)."""
-    now = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-    return SystemExit(f"{now} | ERROR    | crowdsec_metrics | {message}")
+    """Log a config error in the shared layout and return the exit that aborts startup."""
+    LOG.print_log("ERROR", "ERROR", message)
+    return SystemExit(1)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -77,8 +86,10 @@ def _parse_env_line(line: str) -> tuple[str, str] | None:
         return None
 
     value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        value = value[1:-1]
+    # A quoted value may be followed by whitespace and a '#' comment; a '#' inside the quotes is data.
+    quoted = re.fullmatch(r"([\"'])(.*?)\1(?:\s+#.*)?", value)
+    if quoted:
+        value = quoted.group(2)
     else:
         # Unquoted values: dotenv semantics treat whitespace followed by '#'
         # as the start of an inline comment. A '#' directly abutting the
@@ -113,25 +124,11 @@ def load_settings_env(path: Path, *, override: bool) -> None:
 load_settings_env(BASE_DIR / "settings.env", override=True)
 
 
-def _positive_timeout[N: (int, float)](name: str, cast: type[N], default: N) -> N:
-    """Read a timeout from the environment as a finite number greater than zero.
-
-    An unset or empty variable uses the default. A value that is set but
-    unusable (unparsable, zero, negative, nan, inf) aborts startup: silently
-    falling back would hide a typo, and 0, nan and inf would disable or break
-    the HTTP timeout.
-    """
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = cast(raw)
-    except ValueError:
-        raise _exit(f"Config Error: {name} must be a finite number greater than 0, got {raw!r}") from None
-    if not math.isfinite(value) or value <= 0:
-        raise _exit(f"Config Error: {name} must be a finite number greater than 0, got {raw!r}")
-    return value
-
+RUN_ONCE = os.getenv("RUN_ONCE", "").strip().lower() == "true"
+RUN_INTERVAL_SECONDS = schedule_interval_seconds(os.environ)
+# Request timeouts follow the schedule; the LAPI client tries them in order after a timeout.
+CROWDSEC_LAPI_TIMEOUTS = lapi_timeouts(RUN_INTERVAL_SECONDS)
+REQUEST_TIMEOUT_CAP = timeout_cap_seconds(RUN_INTERVAL_SECONDS)
 
 HOSTNAME_OVERRIDE = os.getenv("HOSTNAME_OVERRIDE", "")
 
@@ -160,12 +157,11 @@ if any(ch in CROWDSEC_LAPI_PASSWORD for ch in "\r\n\x00"):
 
 # Fallback for direct host runs: CrowdSec's own watcher credentials file, used
 # when the URL, machine ID or password is not supplied via the environment.
-CROWDSEC_LAPI_CREDENTIALS_PATH = os.getenv("CROWDSEC_LAPI_CREDENTIALS_PATH", "/etc/crowdsec/local_api_credentials.yaml")
+# An empty value uses the default: Path("") would point at the working directory.
+CROWDSEC_LAPI_CREDENTIALS_PATH = (
+    os.getenv("CROWDSEC_LAPI_CREDENTIALS_PATH", "").strip() or "/etc/crowdsec/local_api_credentials.yaml"
+)
 CROWDSEC_LAPI_VALIDATE_CERTIFICATE = _env_bool("CROWDSEC_LAPI_VALIDATE_CERTIFICATE", True)
-CROWDSEC_LAPI_TIMEOUT = max(_positive_timeout("CROWDSEC_LAPI_TIMEOUT", float, 30.0), 1.0)
-
-# Initial alert limit per LAPI call; a full response escalates it up to crowdsec.MAX_ALERT_FETCH_LIMIT.
-CROWDSEC_ALERT_LIMIT = _env_int("CROWDSEC_ALERT_LIMIT", 10000, minimum=1)
 
 
 def _require_bare_host(name: str, raw: str) -> str:
@@ -187,91 +183,77 @@ def _require_bare_host(name: str, raw: str) -> str:
         )
     if "/" in host:
         raise _exit(f"Config Error: {name} must be a host name without a path, got {raw!r}")
+    if any(ch in host for ch in "?#@"):
+        raise _exit(
+            f"Config Error: {name} must be a plain host name without query, fragment or credentials, got {raw!r}"
+        )
     # A bracketed IPv6 literal legitimately contains colons; anything else with
     # a colon is a host:port pair that would collide with the separate port
     # setting.
-    if ":" in host and not host.startswith("["):
+    if host.startswith("["):
+        try:
+            if not host.endswith("]"):
+                raise ValueError(host)
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            raise _exit(f"Config Error: {name} has a malformed IPv6 literal, got {raw!r}") from None
+    elif ":" in host:
         raise _exit(
             f"Config Error: {name} must not include a port; set {name.rsplit('_', 1)[0]}_PORT instead (got {raw!r})"
         )
     return host
 
 
+def _resolve_endpoint(prefix: str, *, bare_https: bool, bare_port: int) -> tuple[str, int, bool]:
+    """Return host, port and TLS flag of `<prefix>_URL`.
+
+    A `http(s)://host[:port]` value carries all three (the port defaults to the scheme's). A bare
+    host keeps the previous behavior: `<prefix>_PORT` and `<prefix>_USE_HTTPS` still apply to it.
+    """
+    name = f"{prefix}_URL"
+    raw = os.getenv(name, "").strip() or "localhost"
+    try:
+        split = split_endpoint(name, raw)
+    except ValueError as e:
+        raise _exit(f"Config Error: {e}") from None
+    if split is not None:
+        host, port, https = split
+        return host, port or (443 if https else 80), https
+    host = _require_bare_host(name, raw)
+    port = _env_int(f"{prefix}_PORT", bare_port, minimum=1, maximum=65535)
+    return host, port, _env_bool(f"{prefix}_USE_HTTPS", bare_https)
+
+
 # InfluxDB configuration
-INFLUXDB_URL = _require_bare_host("INFLUXDB_URL", os.getenv("INFLUXDB_URL", "localhost"))
-INFLUXDB_PORT = _env_int("INFLUXDB_PORT", 443, minimum=1, maximum=65535)
-INFLUXDB_USE_HTTPS = _env_bool("INFLUXDB_USE_HTTPS", True)
+INFLUXDB_URL, INFLUXDB_PORT, INFLUXDB_USE_HTTPS = _resolve_endpoint("INFLUXDB", bare_https=True, bare_port=443)
 INFLUXDB_VALIDATE_CERTIFICATE = _env_bool("INFLUXDB_VALIDATE_CERTIFICATE", True)
 INFLUXDB_ORGANIZATION = os.getenv("INFLUXDB_ORGANIZATION", "myOrg")
 INFLUXDB_BUCKET = os.getenv("INFLUXDB_BUCKET", "crowdsec")
 
 # InfluxDB Security Settings. The TLS version bounds live in
-# `influxdb.TLS12Adapter` (ssl.TLSVersion.TLSv1_2 … TLSv1_3); only the cipher
-# list is configured here.
+# `gillbates_influxdb_client.hardened_tls_context` (TLS 1.2 to 1.3); only the
+# cipher list is configured here.
 INFLUXDB_CIPHERS = "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20:!aNULL:!MD5:!DSS"
 
 INFLUXDB_TOKEN = os.getenv("INFLUXDB_TOKEN", "")
+if METRICS_BACKEND == "influxdb2" and not INFLUXDB_TOKEN:
+    raise _exit("Config Error: METRICS_BACKEND=influxdb2 requires INFLUXDB_TOKEN")
 
 
 # QuestDB configuration (used when METRICS_BACKEND=questdb)
-QUESTDB_URL = _require_bare_host("QUESTDB_URL", os.getenv("QUESTDB_URL", "localhost"))
-QUESTDB_PORT = _env_int("QUESTDB_PORT", 9000, minimum=1, maximum=65535)
-QUESTDB_USE_HTTPS = _env_bool("QUESTDB_USE_HTTPS", False)
+QUESTDB_URL, QUESTDB_PORT, QUESTDB_USE_HTTPS = _resolve_endpoint("QUESTDB", bare_https=False, bare_port=9000)
 QUESTDB_VALIDATE_CERTIFICATE = _env_bool("QUESTDB_VALIDATE_CERTIFICATE", True)
-QUESTDB_TABLE = os.getenv("QUESTDB_TABLE", "crowdsec")
+QUESTDB_TABLE = os.getenv("QUESTDB_TABLE", "").strip() or "crowdsec"
 QUESTDB_TOKEN = os.getenv("QUESTDB_TOKEN", "")
 QUESTDB_USERNAME = os.getenv("QUESTDB_USERNAME", "")
 QUESTDB_PASSWORD = os.getenv("QUESTDB_PASSWORD", "")
-
-_TTL_UNITS = {"h": "HOURS", "d": "DAYS", "w": "WEEKS", "M": "MONTHS", "y": "YEARS"}
-# Months and years are approximated; the day count is only used to compare a
-# profile's raw window against the configured total retention, never to compute
-# a retention boundary.
-_TTL_UNIT_HOURS = {"h": 1, "d": 24, "w": 24 * 7, "M": 24 * 30, "y": 24 * 365}
-
-
-def _split_questdb_ttl(raw: str) -> tuple[int, str] | None:
-    """Split '365d' into (365, 'd'), or None when the TTL is disabled."""
-    value = raw.strip()
-    if value in {"", "0"}:
-        return None
-    match = re.fullmatch(r"([0-9]+)\s*([hdwMy])", value)
-    if not match:
-        raise ValueError(f"QUESTDB_TTL must look like 365d, 12w, 6M, 1y or 48h, got {raw!r}")
-    amount = int(match.group(1))
-    if amount == 0:
-        return None
-    return amount, match.group(2)
-
-
-def parse_questdb_ttl(raw: str) -> str | None:
-    """Convert a TTL such as '365d' into QuestDB's TTL clause value ('365 DAYS').
-
-    Accepts 365d, 12w, 6M, 1y or 48h. '', '0' or '0d' disable the TTL (None).
-    Raises ValueError on anything else.
-    """
-    parsed = _split_questdb_ttl(raw)
-    if parsed is None:
-        return None
-    amount, unit = parsed
-    return f"{amount} {_TTL_UNITS[unit]}"
-
-
-def questdb_ttl_days(raw: str) -> int | None:
-    """Whole days covered by a QuestDB TTL string, or None when it is disabled."""
-    parsed = _split_questdb_ttl(raw)
-    if parsed is None:
-        return None
-    amount, unit = parsed
-    return amount * _TTL_UNIT_HOURS[unit] // 24
-
 
 # Retention applied to the QuestDB table after each write (ALTER TABLE ... SET
 # TTL). Default 365d; "0" disables.
 _QUESTDB_TTL_RAW = os.getenv("QUESTDB_TTL", "365d")
 try:
-    QUESTDB_TTL = parse_questdb_ttl(_QUESTDB_TTL_RAW)
-    QUESTDB_TTL_DAYS = questdb_ttl_days(_QUESTDB_TTL_RAW)
+    QUESTDB_TTL = parse_ttl(_QUESTDB_TTL_RAW)
+    QUESTDB_TTL_DAYS = ttl_days(_QUESTDB_TTL_RAW)
 except ValueError as _e:
     raise _exit(f"Config Error: {_e}") from None
 
@@ -281,16 +263,10 @@ except ValueError as _e:
 # long-term history into a materialized rollup view, which then carries
 # QUESTDB_TTL. The intervals suit ban data: one row per decision, not a
 # per-second gauge.
-@dataclass(frozen=True)
-class QuestDBDownsamplingProfile:
-    raw_retention_days: int
-    rollup_interval: str
-
-
-QUESTDB_DOWNSAMPLING_PROFILES: dict[str, QuestDBDownsamplingProfile] = {
-    "low": QuestDBDownsamplingProfile(raw_retention_days=90, rollup_interval="1h"),
-    "medium": QuestDBDownsamplingProfile(raw_retention_days=30, rollup_interval="1h"),
-    "high": QuestDBDownsamplingProfile(raw_retention_days=7, rollup_interval="6h"),
+QUESTDB_DOWNSAMPLING_PROFILES: dict[str, DownsamplingProfile] = {
+    "low": DownsamplingProfile(raw_retention_days=90, rollup_interval="1h"),
+    "medium": DownsamplingProfile(raw_retention_days=30, rollup_interval="1h"),
+    "high": DownsamplingProfile(raw_retention_days=7, rollup_interval="6h"),
 }
 # Bumping this changes the rollup view name, so a definition change is additive
 # instead of conflicting with a view an older build created.
@@ -310,7 +286,7 @@ if QUESTDB_DOWNSAMPLING and QUESTDB_DOWNSAMPLING not in QUESTDB_DOWNSAMPLING_PRO
 # export writes one point per *event* inside an alert, which is what carries
 # the request details (http_path, http_verb, target_fqdn, target_user).
 EVENTS_ENABLED = _env_bool("EVENTS_ENABLED", False)
-EVENTS_TABLE = os.getenv("EVENTS_TABLE", f"{QUESTDB_TABLE}_events")
+EVENTS_TABLE = os.getenv("EVENTS_TABLE", "").strip() or f"{QUESTDB_TABLE}_events"
 
 
 def _validate_questdb_event_table(backend: str, events_enabled: bool, alert_table: str, event_table: str) -> None:
@@ -320,23 +296,17 @@ def _validate_questdb_event_table(backend: str, events_enabled: bool, alert_tabl
 
 _validate_questdb_event_table(METRICS_BACKEND, EVENTS_ENABLED, QUESTDB_TABLE, EVENTS_TABLE)
 
-# Time window passed to the LAPI `since` parameter. Must stay comfortably
-# larger than the export interval so nothing falls between two runs. The whole
-# window is re-sent on every run and the backend deduplicates, so this value
-# also sets the write amplification: window / run interval.
-EVENTS_SINCE = os.getenv("EVENTS_SINCE", "30m").strip()
-if not re.fullmatch(r"[0-9]+[smhd]", EVENTS_SINCE):
-    raise _exit(f"Config Error: EVENTS_SINCE must look like 30m, 2h or 1d, got {EVENTS_SINCE!r}")
-
-# Performance and behavior settings
-REQUEST_TIMEOUT = _positive_timeout("REQUEST_TIMEOUT", int, 30)
+# LAPI `since` window of the event export, derived from the schedule and the QuestDB retention.
+# Every run resends the whole window and the backend deduplicates.
+EVENTS_SINCE = events_window(
+    RUN_INTERVAL_SECONDS, one_shot=RUN_ONCE, ttl_days=QUESTDB_TTL_DAYS if METRICS_BACKEND == "questdb" else None
+)
 
 __all__ = [
-    "CROWDSEC_ALERT_LIMIT",
     "CROWDSEC_LAPI_CREDENTIALS_PATH",
     "CROWDSEC_LAPI_MACHINE_ID",
     "CROWDSEC_LAPI_PASSWORD",
-    "CROWDSEC_LAPI_TIMEOUT",
+    "CROWDSEC_LAPI_TIMEOUTS",
     "CROWDSEC_LAPI_URL",
     "CROWDSEC_LAPI_VALIDATE_CERTIFICATE",
     "EVENTS_ENABLED",
@@ -352,6 +322,7 @@ __all__ = [
     "INFLUXDB_USE_HTTPS",
     "INFLUXDB_VALIDATE_CERTIFICATE",
     "LOG_LEVEL",
+    "LOG_SOURCE",
     "METRICS_BACKEND",
     "QUESTDB_DOWNSAMPLING",
     "QUESTDB_DOWNSAMPLING_DISABLED_PROFILE",
@@ -368,5 +339,7 @@ __all__ = [
     "QUESTDB_USERNAME",
     "QUESTDB_USE_HTTPS",
     "QUESTDB_VALIDATE_CERTIFICATE",
-    "REQUEST_TIMEOUT",
+    "REQUEST_TIMEOUT_CAP",
+    "RUN_INTERVAL_SECONDS",
+    "RUN_ONCE",
 ]

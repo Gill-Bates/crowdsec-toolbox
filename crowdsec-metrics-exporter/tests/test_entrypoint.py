@@ -57,7 +57,6 @@ def sandbox(tmp_path):
         "RUN_EVERY_HOUR",
         "RUN_INTERVAL",
         "EVENTS_ENABLED",
-        "EVENTS_SINCE",
         "HEALTHCHECK_MAX_AGE_SECONDS",
     ):
         env.pop(key, None)
@@ -169,10 +168,13 @@ def test_every_hour_interval_caps_jitter_and_health_window(sandbox):
     os.utime(heartbeat, (timestamp - 22400, timestamp - 22400))
     assert _docker_healthcheck(sandbox, RUN_EVERY_HOUR="6").returncode == 1
 
-    result = _run(sandbox, RUN_EVERY_HOUR="1", HEALTHCHECK_MAX_AGE_SECONDS="900")
-    assert result.returncode == 1
-    assert "HEALTHCHECK_MAX_AGE_SECONDS must be at least 4200s" in result.stderr
-    assert not (sandbox[1] / "health_limits").exists()
+
+def test_removed_healthcheck_override_warns_and_does_not_change_the_limit(sandbox):
+    _lines, stderr = _periodic_output(
+        sandbox, "Scheduling:", RUN_EVERY_HOUR="1", HEALTHCHECK_MAX_AGE_SECONDS="900", STUB_FAST_SLEEP="1"
+    )
+    assert stderr.count("HEALTHCHECK_MAX_AGE_SECONDS is no longer supported") == 1
+    assert (sandbox[1] / "health_limits").read_text().strip() == "4200"
 
 
 def test_next_run_stays_within_slot_and_jitter(sandbox):
@@ -191,25 +193,6 @@ def test_overrunning_run_skips_missed_slots(sandbox):
     lines, stderr = _periodic_output(sandbox, "Run complete", RUN_INTERVAL="1", STUB_RUN_SECONDS="3")
     assert re.search(r"run overran the 1s interval; skipping [1-9]\d* missed slot\(s\)", stderr)
     assert re.search(r"sleeping [01]s", lines[-1])
-
-
-@pytest.mark.parametrize(
-    ("since", "warns"),
-    [("30m", True), ("2h", True), ("30s", True), ("7h", False), ("1d", False), ("bad", False)],
-)
-def test_events_since_shorter_than_interval_plus_jitter_warns(sandbox, since, warns):
-    # 6 h interval: jitter 300 s, so EVENTS_SINCE must exceed 21900 s (about 6.1 h).
-    _lines, stderr = _periodic_output(
-        sandbox, "Scheduling:", RUN_EVERY_HOUR="6", EVENTS_ENABLED="true", EVENTS_SINCE=since, STUB_FAST_SLEEP="1"
-    )
-    assert ("EVENTS_SINCE=" in stderr) is warns
-
-
-def test_events_since_is_not_checked_when_events_are_disabled(sandbox):
-    _lines, stderr = _periodic_output(
-        sandbox, "Scheduling:", RUN_EVERY_HOUR="6", EVENTS_ENABLED="false", EVENTS_SINCE="1m", STUB_FAST_SLEEP="1"
-    )
-    assert stderr == ""
 
 
 def test_run_interval_leading_zero_is_unaffected(sandbox):
@@ -272,3 +255,23 @@ def test_run_once_propagates_exit_code_without_heartbeat(sandbox, rc):
     assert result.returncode == rc
     assert f"rc={rc}" in result.stderr
     assert not (sandbox[1] / "heartbeat").exists()
+
+
+def test_run_once_fails_when_the_heartbeat_cannot_be_written(sandbox):
+    touch = Path(sandbox[2]["PATH"].split(os.pathsep)[0]) / "touch"
+    touch.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    touch.chmod(0o755)
+    result = _run(sandbox, RUN_ONCE="true")
+    assert result.returncode == 1
+    assert "cannot update the heartbeat" in result.stderr
+
+
+def test_scheduling_defaults_match_across_dockerfile_entrypoint_and_example():
+    docker_dir = _ENTRYPOINT.parent
+    dockerfile = _DOCKERFILE.read_text(encoding="utf-8")
+    example = (docker_dir / "settings.env.example").read_text(encoding="utf-8")
+    script = _ENTRYPOINT.read_text(encoding="utf-8")
+    for name, default in (("RUN_INTERVAL", "60"), ("RUN_ONCE", "false")):
+        assert re.search(rf"^\s*{name}={default}\b", dockerfile, re.MULTILINE)
+        assert re.search(rf"^{name}={default}$", example, re.MULTILINE)
+        assert f"${{{name}:-{default}}}" in script

@@ -95,12 +95,15 @@ def _redact_query(query: str) -> str:
 
 
 def _redact_uri(value: str) -> str:
-    """Redact sensitive query parameters while keeping the URI readable."""
+    """Redact sensitive query parameters and URL userinfo while keeping the URI readable."""
     parts = urlsplit(value)
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = "[REDACTED]@" + netloc.rpartition("@")[2]
     redacted_query = _redact_query(parts.query)
-    if redacted_query == parts.query:
+    if redacted_query == parts.query and netloc == parts.netloc:
         return value
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, redacted_query, parts.fragment))
+    return urlunsplit((parts.scheme, netloc, parts.path, redacted_query, parts.fragment))
 
 
 MAX_FIELD_LENGTH = 2_000

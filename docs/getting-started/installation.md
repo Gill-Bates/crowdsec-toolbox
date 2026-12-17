@@ -13,10 +13,10 @@ installable packages; the manifest exists only to declare
 
 | Manifest | Group | Contents |
 |---|---|---|
-| `crowdsec-abuse-reporter/pyproject.toml` | `default` | `dnspython`, `geoip2`, `httpx` |
-| | `dev` | `pytest`, `ruff` |
-| `crowdsec-metrics-exporter/pyproject.toml` | `default` | `httpx`, `requests`, `urllib3` |
-| | `dev` | `pytest`, `ruff` |
+| `crowdsec-abuse-reporter/pyproject.toml` | `default` | `dnspython` (the HTTP stack `httpx2` comes with the `gillbates-*` packages) |
+| | `dev` | `pytest`, `ruff`, `jsonschema`, `httpx2` |
+| `crowdsec-metrics-exporter/pyproject.toml` | `default` | none (only the `gillbates-*` packages) |
+| | `dev` | `pytest`, `ruff`, `httpx2` |
 | `docs/pyproject.toml` | `default` | Zensical site builder |
 
 Each manifest also carries its own `[project].version` and its own
@@ -25,6 +25,13 @@ Each manifest also carries its own `[project].version` and its own
 !!! warning "pip 25.1 or newer is required"
     `pip install --group` is what reads these groups. Older pip versions fail
     with an unrecognised option.
+
+!!! warning "The shared packages are not in the groups"
+    The `gillbates-*` packages are listed in each manifest's `[project].dependencies`, which
+    `--group` does not read. A host install has to install that list as well; the commands below do
+    so. The packages live in a private git repository, so the host needs `git`, a C compiler for the
+    wheel build and read access (a git credential for `Gill-Bates/python-libraries`). The container
+    images need none of this on the host: they build the packages in the `libs` stage.
 
 ## crowdsec-abuse-reporter
 
@@ -37,7 +44,11 @@ python3.14 -m venv .venv
 source .venv/bin/activate
 
 pip install --upgrade pip
-pip install --group /opt/crowdsec-toolbox/crowdsec-abuse-reporter/pyproject.toml:default
+python -c 'import sys, tomllib; print(*tomllib.load(open(sys.argv[1], "rb"))["project"]["dependencies"], sep="\n")' \
+    /opt/crowdsec-toolbox/crowdsec-abuse-reporter/pyproject.toml > /tmp/abuse-reporter-requirements.txt
+pip install -r /tmp/abuse-reporter-requirements.txt \
+    --group /opt/crowdsec-toolbox/crowdsec-abuse-reporter/pyproject.toml:default
+rm /tmp/abuse-reporter-requirements.txt
 ```
 
 Configure and run it from the project directory:
@@ -71,7 +82,9 @@ cd /opt/crowdsec-toolbox/crowdsec-metrics-exporter
 python3.14 -m venv /opt/jobs/crowdsec_influx
 source /opt/jobs/crowdsec_influx/bin/activate
 pip install --upgrade pip
-pip install --group pyproject.toml:default
+python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > /tmp/metrics-exporter-requirements.txt
+pip install -r /tmp/metrics-exporter-requirements.txt --group pyproject.toml:default
+rm /tmp/metrics-exporter-requirements.txt
 cp docker/settings.env.example settings.env
 # edit settings.env with your CrowdSec and InfluxDB/QuestDB details
 python main.py
@@ -103,9 +116,8 @@ so scheduling is cron's job:
 * * * * * cd /opt/crowdsec-toolbox/crowdsec-metrics-exporter && /opt/jobs/crowdsec_influx/bin/python main.py
 ```
 
-The `RUN_INTERVAL`, `RUN_EVERY_HOUR`, `RUN_ONCE` and
-`METRICS_INTERVAL` variables are read by the container entrypoints, **not** by
-the applications. A host run ignores them entirely.
+The `RUN_INTERVAL`, `RUN_EVERY_HOUR` and `RUN_ONCE` variables are read by the container entrypoints,
+**not** by the applications. A host run ignores them entirely.
 
 ## Exit codes
 
@@ -115,7 +127,7 @@ the container health checks able to detect a broken run.
 | Code | crowdsec-abuse-reporter | crowdsec-metrics-exporter |
 |---|---|---|
 | `0` | Normal run; per-report DNS or send failures still exit 0 | Success, including "nothing new to export" |
-| `1` | Hard failure: config, GeoIP cold start, DB init, LAPI fetch, database error | LAPI fetch, backend write, QuestDB version (not 10.x), dedup gate or TTL failed |
+| `1` | Hard failure: config, GeoIP cold start, DB init, LAPI fetch, database error | LAPI fetch, backend write, QuestDB version (older than 10), dedup gate or TTL failed |
 | `130` | Interrupted | — |
 
 ## Next steps

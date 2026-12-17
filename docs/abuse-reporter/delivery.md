@@ -45,7 +45,7 @@ every row.
 ## Crash recovery does not retry
 
 A row left `pending` by a crash is moved by the reaper to the terminal state
-`unknown_send_state` after `PENDING_REAP_MINUTES`. It is **never** retried.
+`unknown_send_state` after twice the worst-case duration of one send (at least 10 minutes). It is **never** retried.
 
 !!! danger "Why a crashed claim is never retried"
     The crash can have happened *after* SMTP accepted the mail. Retrying would
@@ -60,8 +60,9 @@ may already be delivered. The report is stored as `unknown_send_state` and is
 **never** retried, like a crashed claim.
 
 A refusal of only some primary recipients counts as delivered. If *all* primary
-recipients are refused, the report stays `failed` and is retried next run; BCC
-copies that were accepted are then sent again.
+recipients are refused, the report stays `failed` and is retried next run. Within one
+run, a temporary (4xx) refusal is retried for the refused primary recipients only, so
+an accepted BCC copy is not re-sent; on a new run it is sent again.
 
 ## The key is a pair
 
@@ -103,7 +104,7 @@ atomic compare-and-set.
 | SMTP send fails for one report | Recorded as failed (or `unknown_send_state` after a connection loss mid-transfer); the run still exits `0` |
 | Spooled metrics cannot be flushed at startup (gate, TTL or loss error) | Run exits `1`, also when there are no new alerts |
 | Metrics backend write fails | Points stay in the SQLite outbox and are re-sent next run; the run still exits `0`. Mails are **not** resent. |
-| QuestDB is not a 10.x release | Nothing is written and no mail is sent; the outbox is kept and the run exits `1`. Upgrade the server |
+| QuestDB is older than 10 or its version cannot be read | Nothing is written and no mail is sent; the outbox is kept and the run exits `1`. Upgrade the server |
 | QuestDB dedup cannot be verified | Nothing is written and every point stays in the outbox; the run exits `1` at once and retries the gate next run |
 | QuestDB `QUESTDB_TTL` cannot be set after a write | The points were delivered and leave the outbox, they are not resent; the run exits `1` |
 | Metrics outbox reaches 90% of its bound | Run exits `1` — a prolonged outage is about to discard points; also applies when there is nothing to send |

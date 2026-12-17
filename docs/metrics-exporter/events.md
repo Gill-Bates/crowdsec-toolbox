@@ -6,8 +6,9 @@ information. With `EVENTS_ENABLED=true` a second pass writes one point per
 
 ## How it works
 
-The pass reads `GET /v1/alerts?since=<EVENTS_SINCE>` and writes one point per
-event into `EVENTS_TABLE`.
+The pass reads `GET /v1/alerts?since=<window>` and writes one point per
+event into `EVENTS_TABLE`. The window is derived, see
+[Derived values](configuration.md#derived-values).
 
 Whether that response already embeds `events[]` depends on the CrowdSec version,
 so alerts that arrive without them are enriched individually via
@@ -43,16 +44,17 @@ alert table's weaker key and why it is weaker.
 !!! warning "Changing the upsert key does not rewrite existing rows"
     QuestDB applies the new key to future inserts; it does not repair rows that
     may already have collided under the earlier key. Events still inside
-    `EVENTS_SINCE` are re-sent with host-aware keys, but older collided rows
+    the lookback window are re-sent with host-aware keys, but older collided rows
     cannot be reconstructed from QuestDB alone.
 
 ## Cost
 
 !!! warning "Write amplification is window ÷ interval"
-    Every run re-sends the whole `EVENTS_SINCE` window and the backend discards
-    what it already has. Keep the window comfortably above the export interval so
-    nothing falls between two runs — but with a 60 s interval and a 30 m window,
-    each event is sent about **30 times** before it ages out.
+    Every run re-sends the whole lookback window and the backend discards what it
+    already has. The window is derived from `RUN_INTERVAL` (two runs plus jitter
+    plus 5 min, at least 10 min), so with a 60 s interval each event is sent about
+    **10 times** before it ages out. A longer interval widens the window but sends
+    each event fewer times.
 
 !!! warning "The events table grows much faster than the alert table"
     Volume scales with the number of events per alert, and a single HTTP scan

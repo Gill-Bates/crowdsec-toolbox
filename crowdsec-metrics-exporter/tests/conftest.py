@@ -14,6 +14,8 @@ _PREFIXES = ("LOG_LEVEL", "METRICS_BACKEND", "CROWDSEC_", "INFLUXDB_", "QUESTDB_
 
 for _key in [key for key in os.environ if key.startswith(_PREFIXES)]:
     del os.environ[_key]
+# influxdb2 is the default backend and requires a token at import time.
+os.environ.update({"INFLUXDB_TOKEN": "test-value"})
 
 
 @pytest.fixture
@@ -21,7 +23,7 @@ def isolated_main(monkeypatch):
     """Return `main` with its process wiring stubbed; the test supplies the data sources."""
     import main
 
-    monkeypatch.setattr(main, "register_handlers", lambda: None)
+    monkeypatch.setattr(main, "exit_on_signal", lambda *_args, **_kwargs: lambda: None)
     monkeypatch.setattr(main, "get_hostname", lambda: "host")
     monkeypatch.setattr(main, "EVENTS_ENABLED", False)
     return main
@@ -35,3 +37,11 @@ def sent_payloads(monkeypatch):
     sent = []
     monkeypatch.setattr(main, "_send", lambda payload, *_a: sent.append(payload) or main.SendStatus.OK)
     return sent
+
+
+@pytest.fixture(autouse=True)
+def no_release_lookup(monkeypatch):
+    """Keep the startup banner offline; tests of the lookup itself patch it again."""
+    from gillbates_logging import version_check
+
+    monkeypatch.setattr(version_check, "fetch_latest_version", lambda _repo: None)

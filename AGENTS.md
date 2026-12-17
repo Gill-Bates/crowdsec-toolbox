@@ -1,4 +1,4 @@
-<!-- Generated: 2026-09-23 | Updated: 2026-11-19 -->
+<!-- Generated: 2026-09-23 | Updated: 2026-12-17 -->
 
 # crowdsec-toolbox
 
@@ -12,7 +12,7 @@ path, and shares no application code with its siblings. Each tool has its own
 | File | Description |
 |------|-------------|
 | `README.md` | Project overview linking to each tool's README |
-| `LICENSE` | MIT license for the repository; `docs/license.md` is generated from it in CI |
+| `LICENSE` | MPL-2.0 for the repository (the private `gillbates-*` packages in the images are proprietary and ship only compiled); `docs/license.md` is generated from it in CI |
 | `ruff.toml` | Shared ruff baseline (rules, `BLE001` ignore, formatter); the tools and `.github/scripts/ruff.toml` extend it. Not a Python manifest, so the root-`pyproject.toml` ban does not apply |
 | `setup.conf` | Reference of the local setup and manual build/push commands; the only `setup.conf` in the repository (tools have none of their own) |
 | `.gitignore` | Repo-wide ignores: caches, venvs (`.venv/`, `.venv.*`), `*.db*`, `*.sqlite*`, `*.log`, `settings.env`, `settings-*.env`, `BUILD_INFO`, generated `site/` and `docs/license.md`, `.omc/`, `.claude/`, `.github/skills/`, `*.backup` |
@@ -25,7 +25,7 @@ path, and shares no application code with its siblings. Each tool has its own
 | `crowdsec-abuse-reporter/` | CrowdSec LAPI bans → Abusix contact lookup → X-ARF abuse mail, at-most-once (see `crowdsec-abuse-reporter/AGENTS.md`) |
 | `crowdsec-metrics-exporter/` | CrowdSec decisions via the Local API → InfluxDB 2.x or QuestDB time series (see `crowdsec-metrics-exporter/AGENTS.md`) |
 | `docs/` | Central documentation site (Zensical) — see `docs/AGENTS.md` |
-| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `docs-build.yml`), `scripts/` (`ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `release_tags.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
+| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `docs-build.yml`), `scripts/` (`check_private_packages.py` (allowlist and strip check for the `gillbates-*` packages, used by both Dockerfiles and `release.yml`), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
 
 ## For AI Agents
 
@@ -34,8 +34,35 @@ path, and shares no application code with its siblings. Each tool has its own
   `crowdsec-abuse-reporter/pyproject.toml`,
   `crowdsec-metrics-exporter/pyproject.toml` and `docs/pyproject.toml` (the Zensical
   toolchain). Do not add a root `pyproject.toml` or per-tool `requirements.txt`;
-  CI rejects both. Do not extract shared packages — `logger.py`, `config.py` etc.
-  are duplicated on purpose so each tool deploys independently.
+  CI rejects both. Code shared between the tools is never imported across tool
+  directories: either it is duplicated on purpose (`banner.py`, `version.py`, the
+  `settings.env` parser and the QuestDB downsampling definitions in `config.py`, kept in sync by
+  `.github/scripts/test_shared_code.py`), or it lives in a package of the private
+  `Gill-Bates/python-libraries` repository:
+
+  | Package | Path in `python-libraries` | Used by |
+  |---------|----------------------------|---------|
+  | `gillbates-crowdsec-lapi-client` | `packages/crowdsec-lapi-client/` | both tools (`app/crowdsec.py` binds it in each) |
+  | `gillbates-logging` | `packages/logging/` | both tools (`logger.py`, `banner.py` are thin bindings) |
+  | `gillbates-influxdb-client` | `packages/influxdb-client/` | metrics exporter (`app/influxdb.py`), abuse reporter (`app/metrics.py`) |
+  | `gillbates-questdb-client` | `packages/questdb-client/` | both tools |
+  | `gillbates-smtp-client` | `packages/smtp-client/` | abuse reporter |
+  | `gillbates-shutdown-handler` | `packages/shutdown-handler/` | both tools (SIGINT/SIGTERM handling in `main.py`) |
+  | `gillbates-geoip` | `packages/geoip/` | abuse reporter (`app/geoip.py` is a thin binding) |
+  | `gillbates-public-ip` | `packages/public-ip/` | abuse reporter (`get_node_ip()` in `app/crowdsec.py`, `app/autowhitelist.py`) |
+
+  Each package is pinned by git tag in the tool's `[project].dependencies`. For local dev,
+  install it editable from a checkout (`pip install -e /opt/python-libraries/packages/<name>`);
+  the image and CI install it from the pinned tag (git plus a token: `RELEASE_TOKEN` in CI,
+  the BuildKit secret `python_libraries_token` in `docker build`), so the tag must exist
+  before a build. The python-libraries CI creates `<name>-vX.Y.Z` once per new version.
+- Private packages ship compiled only: each Dockerfile has a `libs` stage that builds every
+  `gillbates-*` requirement of the tool's manifest into a wheel and runs
+  `.github/scripts/check_private_packages.py --require-stripped wheels /wheels`; the runtime
+  stage installs only those wheels from `/tmp/libs-wheels` (no git, compiler or token), and
+  `release.yml` re-checks the finished image with the `tree` mode. A pinned tag must therefore
+  be a Cython release of `python-libraries`; the checker is the one shared copy, allowlisted in
+  both `Dockerfile.dockerignore` files.
 - Each tool's runtime group is called `default`, its tooling group `dev`. Each
   manifest also carries that component's `[project].version`, its `[tool.pytest.ini_options]`
   and a `[tool.ruff]` that only sets `extend = "../ruff.toml"` plus tool-specific
@@ -57,6 +84,9 @@ path, and shares no application code with its siblings. Each tool has its own
   must also be contained in `main`. Both images go to one Docker Hub repository
   (`crowdsec-toolbox`), tagged `<tool>-<version>` and `<tool>-latest` — there is
   deliberately no bare `latest`, since it could only mean one of the two tools.
+  A rebuilt tag replaces its `<tool>-<version>` images and its GitHub Release; after a new
+  stable release older version tags are deleted from Docker Hub, and objects no tag reaches any
+  more are pruned (`prune_replaced.py`), so `DOCKERHUB_TOKEN` needs Delete permission.
 
 ### Testing Requirements
 ```bash

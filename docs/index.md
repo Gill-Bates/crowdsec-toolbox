@@ -49,7 +49,7 @@ to send abuse reports, the exporter to send time-series metrics, or run both.
     them to InfluxDB 2.x or QuestDB. Both backends deduplicate repeated exports;
     the exporter keeps no persistent local state.
 
-    `InfluxDB 2.x` · `QuestDB 10.x` · `Backend deduplication`
+    `InfluxDB 2.x` · `QuestDB 10+` · `Backend deduplication`
 
     [Explore Metrics Exporter](metrics-exporter/index.md){ .cst-card-link }
 
@@ -116,7 +116,7 @@ These ordered paths show which systems each tool reads from and writes to.
 |---|---|---|
 | **What it does** | Turns CrowdSec bans into abuse reports | Exports CrowdSec decisions as time series |
 | **Source** | CrowdSec Local API (LAPI), direct | CrowdSec Local API (LAPI), direct |
-| **Output** | X-ARF v4.2.0 email to the abuse contact | InfluxDB 2.x or QuestDB 10.x (line protocol over HTTP) |
+| **Output** | X-ARF v4.2.0 email to the abuse contact | InfluxDB 2.x or QuestDB 10+ (line protocol over HTTP) |
 | **Enrichment** | GeoIP (GeoLite2 City + ASN) | — |
 | **Contact lookup** | Abusix DNS abuse-contact database | — |
 | **Idempotency** | SQLite, at-most-once per `(AlertId, IPAddress)` | Backend-side deduplication, no local state |
@@ -164,4 +164,6 @@ Import the JSON, choose a QuestDB data source and table, then follow the
 
 ## License
 
-Released under the [MIT License](https://github.com/Gill-Bates/crowdsec-toolbox/blob/main/LICENSE).
+Released under the [Mozilla Public License 2.0](https://github.com/Gill-Bates/crowdsec-toolbox/blob/main/LICENSE). The Docker images also contain
+proprietary `gillbates-*` libraries as compiled modules: personal, non-commercial use as part of the
+image is allowed, any commercial use needs prior written permission from the copyright holder.

@@ -15,12 +15,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2
+from gillbates_questdb_client.client import NEGATIVE_RECHECK_SECONDS, RETRY_BACKOFF_SECONDS
+from gillbates_questdb_client.retention import PENDING_WARN_AFTER
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ["SMTP_PASSWORD"] = ""
 
-from app import config, database, metrics
+from app import database, metrics
 from app import main as crowdsec_main
 
 
@@ -42,11 +44,8 @@ class _TempDbMixin:
         self._tmp.cleanup()
 
 
-_RealClient = httpx.Client
-
-
 class _FakeQuestDb:
-    """Stub of QuestDB's /write and /exec endpoints behind an httpx MockTransport.
+    """Stub of QuestDB's /write and /exec endpoints behind an httpx2 MockTransport.
 
     The SQL behaviour rests on QuestDB's documentation, not on a live server.
     `alter_applies=False` models an ALTER that answers 200 but changes nothing
@@ -73,6 +72,7 @@ class _FakeQuestDb:
         self.views: list[list] = []
         self.state_rows: list[list] = []
         self.on_write = None  # called after each /write, to model the async refresh
+        self.on_sleep = None  # called when the client waits: the refresh progresses meanwhile
         self.build_info = build_info
         self.events: list[tuple[str, str]] = []
 
@@ -88,21 +88,22 @@ class _FakeQuestDb:
         # The shared downsampling state table has its own CREATE TABLE; it is not the report table.
         return sum(1 for query in self.queries if query.startswith(prefix) and "_crowdsec_downsampling" not in query)
 
-    def handler(self, request: httpx.Request) -> httpx.Response:
+    def handler(self, request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/write":
             self.events.append(("write", request.content.decode()))
             if self.on_write:
                 self.on_write()
-            return httpx.Response(204)
+            return httpx2.Response(204)
         query = request.url.params["query"]
         self.events.append(("exec", query))
         if self.exec_fail and (status := self.exec_fail(query)):
-            return httpx.Response(status, text="injected")
+            return httpx2.Response(status, text="injected")
         rows: list = []
         if query == "SELECT build()":
             rows = [] if self.build_info is None else [[self.build_info]]
-        elif query.startswith("SELECT dedup, walEnabled FROM tables()"):
-            rows = [[self.dedup, self.wal]] if self.exists else []
+        elif query.startswith("SELECT dedup, walEnabled"):
+            # tables() also reports the designated timestamp, which the app declares as "timestamp".
+            rows = [[self.dedup, self.wal, "timestamp"]] if self.exists else []
         elif query.startswith("SELECT dedup FROM tables()"):
             rows = [[self.dedup]] if self.exists else []
         elif query.startswith("CREATE TABLE"):
@@ -111,43 +112,54 @@ class _FakeQuestDb:
         elif "DEDUP ENABLE UPSERT KEYS" in query:
             if self.alter_applies:
                 self.dedup, self.keys = True, re.findall(r'"([^"]+)"', query.split("KEYS", 1)[1])
+        elif "FROM wal_tables()" in query:
+            # sequencerTxn: the base-table transaction the views report as their latest
+            rows = [[self.views[0][4]]] if self.views else []
         elif "materialized_views()" in query:
             rows = self.views
         elif "LATEST ON timestamp PARTITION BY table_name" in query:
             rows = self.state_rows
-        elif "table_columns(" in query:
+        elif "table_columns(" in query and "_rollup_" in query:
+            rollup = metrics.ROLLUP
+            rows = [[key] for key in ("timestamp", *rollup.dimensions, *(a for a, _fn, _col in rollup.aggregates))]
+        elif "table_columns(" in query and "upsertKey" in query:
             rows = [[key] for key in self.keys]
+        elif "table_columns(" in query:
+            # Key columns plus the aggregate inputs, which ILP adds with the first row.
+            rows = [[key] for key in (*self.keys, *(c for _a, _fn, c in metrics.ROLLUP.aggregates if c))]
         elif query.startswith("SHOW CREATE TABLE"):
             rows = [[self.show_create]]
         elif "SET TTL" in query:
-            return httpx.Response(self.ttl_status, text="ttl")
-        return httpx.Response(200, json={"dataset": rows})
+            if self.ttl_status == 200:
+                return httpx2.Response(200, json={"ddl": "OK"})
+            return httpx2.Response(self.ttl_status, text="ttl")
+        return httpx2.Response(200, json={"dataset": rows})
 
 
 class _QuestDbStubMixin:
     """Route every QuestDB request of `metrics` to a `_FakeQuestDb`; one gate per test."""
 
+    ttl_days: int | None = 365
+    downsampling = ""
+
     def start_questdb(self, fake: _FakeQuestDb, *, ttl="365 DAYS") -> None:
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(metrics, "METRICS_BACKEND", "questdb"))
-        stack.enter_context(patch.object(metrics, "QUESTDB_TTL", ttl))
-        stack.enter_context(patch.dict(metrics._GATE_RESULTS, clear=True))
-        stack.enter_context(patch.dict(metrics._VERSION_RESULT, clear=True))
-        stack.enter_context(patch.object(metrics.time, "sleep"))
+        client = metrics.build_client(
+            ttl=ttl,
+            ttl_days=self.ttl_days,
+            downsampling=self.downsampling,
+            transport=httpx2.MockTransport(fake.handler),
+            sleep=lambda _seconds: fake.on_sleep and fake.on_sleep(),
+        )
+        stack.enter_context(patch.object(metrics, "_CLIENT", client))
         stack.enter_context(patch.object(metrics, "print_config_info"))
         self.log = MagicMock()
         for level in ("info", "warning", "error"):
             stack.enter_context(
                 patch.object(metrics, f"print_{level}", side_effect=lambda msg, lv=level: self.log(lv.upper(), msg))
             )
-        stack.enter_context(
-            patch.object(
-                metrics.httpx,
-                "Client",
-                side_effect=lambda **kw: _RealClient(transport=httpx.MockTransport(fake.handler), **kw),
-            )
-        )
         self.fake = fake
 
 
@@ -168,7 +180,33 @@ def _minimal_sent_line() -> str:
     )
 
 
+def _point_ts(alert_id: int, ts: datetime) -> int:
+    line = metrics.format_report_line(
+        "m",
+        alert_id=alert_id,
+        ip="198.51.100.1",
+        scenario="ssh",
+        status="sent",
+        recipient="a@example.com",
+        error=None,
+        country="DE",
+        as_number="1",
+        as_name="X",
+        processing_time=0.0,
+        timestamp=ts,
+    )
+    return int(line.rsplit(" ", 1)[1])
+
+
 class LineProtocolTest(unittest.TestCase):
+    def test_alert_id_separates_points_with_equal_tags_and_time(self):
+        ts = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=UTC)
+        first, second, none = _point_ts(1, ts), _point_ts(2, ts), _point_ts(0, ts)
+        self.assertNotEqual(first, second)
+        self.assertEqual(first, _point_ts(1, ts))
+        self.assertEqual(none, int(ts.timestamp()) * 10**9 + 123456000)
+        self.assertEqual({first // 1000, second // 1000, none // 1000}, {none // 1000})
+
     def test_host_tag_is_escaped(self):
         line = metrics.format_report_line(
             "crowdsec-abuse",
@@ -233,8 +271,26 @@ class LineProtocolTest(unittest.TestCase):
             "status=failed,country=DE,as_number=8881,"
             "as_name=1&1\\ Versatel\\,\\ GmbH "
             'alert_id=7i,abuse_email="a\\"b@example.com",processing_time=1.5,'
-            'error_message="550 no such user" 1767225600000000000',
+            'error_message="550 no such user" 1767225600000000007',
         )
+
+    def test_backslash_in_tag_is_kept_or_replaced_never_dropped(self):
+        kept = metrics.format_report_line(
+            "m",
+            alert_id=1,
+            ip="198.51.100.1",
+            scenario="a\\b",
+            status="sent",
+            recipient="",
+            error=None,
+            country="",
+            as_number="",
+            as_name="trailing\\",
+            processing_time=0.1,
+            timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        self.assertIn("scenario=a\\b,", kept)
+        self.assertIn("as_name=trailing/ ", kept)
 
     def test_empty_tags_are_omitted(self):
         line = _minimal_sent_line()
@@ -253,58 +309,187 @@ class LineProtocolTest(unittest.TestCase):
 
 
 class BackendWriteTest(unittest.TestCase):
-    def _response(self, status: int) -> httpx.Response:
-        return httpx.Response(status, text="err")
-
     def test_questdb_uses_bearer_token_and_write_endpoint(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx2.Response(204)
+
+        client = metrics.QuestDBClient(metrics.QuestDBConfig(token="tok"), transport=httpx2.MockTransport(handler))  # noqa: S106
         with (
             patch.object(metrics, "METRICS_BACKEND", "questdb"),
-            patch.object(metrics, "QUESTDB_TOKEN", "tok"),
+            patch.object(metrics, "_CLIENT", client),
             patch.object(metrics, "ensure_questdb_version", return_value=True),
             patch.object(metrics, "ensure_questdb_table", return_value=True),
-            patch.object(metrics, "_post", return_value=self._response(204)) as post,
+            patch.object(metrics, "questdb_rollup_baseline", return_value=None),
+            patch.object(metrics, "apply_questdb_retention", return_value=True),
         ):
             self.assertTrue(metrics.write_points(["a", "b"]))
-        url = post.call_args.args[0]
-        self.assertTrue(url.endswith("/write"))
-        self.assertEqual(post.call_args.kwargs["payload"], "a\nb")
-        self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer tok")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].url.path, "/write")
+        self.assertEqual(requests[0].content, b"a\nb")
+        self.assertEqual(requests[0].headers["Authorization"], "Bearer tok")
 
-    def test_influxdb_requires_204(self):
-        with (
-            patch.object(metrics, "METRICS_BACKEND", "influxdb2"),
-            patch.object(metrics, "print_database_error"),
-            patch.object(metrics, "_post", return_value=self._response(400)),
-        ):
-            self.assertFalse(metrics.write_points(["a"]))
+    def test_questdb_write_retries_transient_failures(self):
+        statuses = iter([503, 503, 204])
+        calls = []
 
-    def test_connection_error_returns_false(self):
-        with (
-            patch.object(metrics, "METRICS_BACKEND", "influxdb2"),
-            patch.object(metrics, "print_database_error"),
-            patch.object(metrics, "_post", side_effect=httpx.ConnectError("down")),
-        ):
-            self.assertFalse(metrics.write_points(["a"]))
+        def handler(request):
+            calls.append(request)
+            return httpx2.Response(next(statuses))
+
+        client = metrics.QuestDBClient(
+            metrics.QuestDBConfig(), transport=httpx2.MockTransport(handler), sleep=lambda _s: None
+        )
+        with patch.object(metrics, "_CLIENT", client):
+            self.assertTrue(metrics.send_to_questdb("a"))
+        self.assertEqual(len(calls), 3)
+
+    def _influx(self, handler, **settings):
+        """Run write_points against an httpx2 mock transport standing in for InfluxDB."""
+        real = metrics.InfluxDBClient
+
+        def factory(config, **kwargs):
+            return real(config, transport=httpx2.MockTransport(handler), sleep=lambda _s: None, **kwargs)
+
+        patches = {"METRICS_BACKEND": "influxdb2"}
+        patches.update(settings)
+        with ExitStack() as stack:
+            for name, value in patches.items():
+                stack.enter_context(patch.object(metrics, name, value))
+            stack.enter_context(patch.object(metrics, "InfluxDBClient", factory))
+            stack.enter_context(patch.object(metrics, "INFLUXDB_TOKEN", "tok"))
+            err = stack.enter_context(patch.object(metrics, "print_database_error"))
+            warn = stack.enter_context(patch.object(metrics, "print_warning"))
+            result = metrics.write_points(["a 1", "b 2"])
+        return result, err, warn
+
+    def test_influxdb_writes_with_token_and_requires_204(self):
+        seen = []
+
+        def handler(request):
+            seen.append(request)
+            return httpx2.Response(204)
+
+        result, err, _ = self._influx(handler)
+        self.assertTrue(result)
+        err.assert_not_called()
+        self.assertEqual(seen[0].url.path, "/api/v2/write")
+        self.assertEqual(seen[0].headers["Authorization"], "Token tok")
+        self.assertEqual(seen[0].content, b"a 1\nb 2\n")
+
+    def test_influxdb_error_status_returns_false(self):
+        result, err, _ = self._influx(lambda _request: httpx2.Response(400, text="err"))
+        self.assertFalse(result)
+        self.assertIn("InfluxDB API error: 400 - err", err.call_args.args[1])
+
+    def test_influxdb_non_204_success_is_not_written(self):
+        result, err, _ = self._influx(lambda _request: httpx2.Response(200, text="odd"))
+        self.assertFalse(result)
+        err.assert_called_once()
+
+    def test_connection_error_returns_false_after_all_retries(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            raise httpx2.ConnectError("down")
+
+        result, err, warn = self._influx(handler)
+        self.assertFalse(result)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(warn.call_count, 3)
+        self.assertIn("attempt 1/4", warn.call_args_list[0].args[0])
+        self.assertIn("Connection error to InfluxDB at", err.call_args.args[1])
+
+    def test_transient_failure_is_retried_then_written(self):
+        answers = iter([httpx2.ConnectError("blip"), httpx2.Response(204)])
+
+        def handler(_request):
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        result, err, warn = self._influx(handler)
+        self.assertTrue(result)
+        err.assert_not_called()
+        warn.assert_called_once()
+
+    def test_rejected_credentials_are_not_retried(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            return httpx2.Response(401, text="unauthorized")
+
+        result, err, _ = self._influx(handler)
+        self.assertFalse(result)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("401", err.call_args.args[1])
 
     def test_disabled_backend_sends_nothing(self):
         with (
             patch.object(metrics, "METRICS_BACKEND", "none"),
-            patch.object(metrics, "_post") as post,
+            patch.object(metrics._CLIENT, "write") as write,
+            patch.object(metrics, "send_to_influxdb") as influx,
         ):
             self.assertTrue(metrics.write_points(["a"]))
-        post.assert_not_called()
+        write.assert_not_called()
+        influx.assert_not_called()
+
+
+class OutboxLimitsTest(_TempDbMixin, unittest.TestCase):
+    """The spool bounds follow the environment instead of settings."""
+
+    def _limits(self, *, free, backend="influxdb2", ttl_days=None):
+        usage = MagicMock(free=free)
+        with (
+            patch.object(metrics, "METRICS_BACKEND", backend),
+            patch.object(metrics, "QUESTDB_TTL_DAYS", ttl_days),
+            patch.object(metrics.shutil, "disk_usage", return_value=usage),
+        ):
+            return metrics.outbox_limits()
+
+    def test_age_defaults_to_30_days(self):
+        self.assertEqual(self._limits(free=10**9)[1], 30)
+
+    def test_age_never_exceeds_the_questdb_retention(self):
+        self.assertEqual(self._limits(free=10**9, backend="questdb", ttl_days=7)[1], 7)
+        self.assertEqual(self._limits(free=10**9, backend="questdb", ttl_days=365)[1], 30)
+        self.assertEqual(self._limits(free=10**9, backend="influxdb2", ttl_days=7)[1], 30)
+        # A sub-day TTL such as 12h yields 0 whole days; None (TTL off) must stay uncapped.
+        self.assertEqual(self._limits(free=10**9, backend="questdb", ttl_days=0)[1], 1)
+        self.assertEqual(self._limits(free=10**9, backend="questdb", ttl_days=None)[1], 30)
+
+    def test_rows_scale_with_free_space_within_bounds(self):
+        tiny = self._limits(free=0)[0]
+        mid = self._limits(free=10 * 1024**3)[0]
+        huge = self._limits(free=10**15)[0]
+        self.assertEqual(tiny, 10_000)
+        self.assertGreater(mid, tiny)
+        self.assertLessEqual(huge, 500_000)
+
+    def test_unreadable_volume_falls_back_to_the_minimum(self):
+        with (
+            patch.object(metrics.shutil, "disk_usage", side_effect=OSError("gone")),
+        ):
+            self.assertEqual(metrics.outbox_limits()[0], 10_000)
+
+    def test_measured_point_size_lowers_the_row_bound(self):
+        database.spool_metric_points(["x" * 4000])
+        small = self._limits(free=10 * 1024**3)[0]
+        database.delete_metric_points([row_id for row_id, _ in database.load_metric_points(10)])
+        database.spool_metric_points(["x" * 40])
+        self.assertLess(small, self._limits(free=10 * 1024**3)[0])
+
+    def test_measured_point_size_counts_utf8_bytes(self):
+        database.spool_metric_points(["é"])
+        self.assertEqual(database.average_metric_point_bytes(), len("é".encode()))
 
 
 class QuestDbTtlTest(_QuestDbStubMixin, unittest.TestCase):
-    def test_parse_ttl(self):
-        self.assertEqual(config.parse_questdb_ttl("365d"), "365 DAYS")
-        self.assertEqual(config.parse_questdb_ttl("6M"), "6 MONTHS")
-        self.assertEqual(config.parse_questdb_ttl("48h"), "48 HOURS")
-        self.assertIsNone(config.parse_questdb_ttl("0"))
-        self.assertIsNone(config.parse_questdb_ttl(""))
-        with self.assertRaises(ValueError):
-            config.parse_questdb_ttl("365")
-
     def test_ttl_applied_after_questdb_write(self):
         self.start_questdb(_FakeQuestDb())
         self.assertEqual(metrics.write_points(["a"]), metrics.WriteStatus.OK)
@@ -395,6 +580,7 @@ class MainMetricsFlowTest(unittest.TestCase):
             "print_config_info",
             "print_database_error",
             "print_whitelisted_asn_table",
+            "detect_own_asns",
             "print_alert_overview_table",
             "init_db",
             "cleanup_old_records",
@@ -413,7 +599,7 @@ class MainMetricsFlowTest(unittest.TestCase):
                 "get_node_ip": MagicMock(return_value="127.0.0.1"),
                 "get_crowdsec_decisions": MagicMock(return_value=[alert] if decisions is None else decisions),
                 "batch_check_processed_alerts": MagicMock(return_value=set()),
-                "deduplicate_and_filter_alerts": MagicMock(return_value=([alert], 0, 0, 0, 0)),
+                "deduplicate_and_filter_alerts": MagicMock(return_value=([alert], 0, 0, 0)),
                 "process_single_alert": MagicMock(return_value=result),
                 "flush_points": MagicMock(return_value=write_ok, side_effect=flush_error),
                 # The saturation check reads the outbox; keep it away from the
@@ -454,19 +640,19 @@ class MainMetricsFlowTest(unittest.TestCase):
         self.assertEqual(run_state.call_args_list[-1].args[0]["last_run_exit_code"], "1")
 
     def test_saturated_outbox_fails_a_run_without_decisions(self):
-        with patch.object(crowdsec_main, "METRICS_OUTBOX_MAX_ROWS", 100):
+        with patch.object(crowdsec_main, "outbox_limits", return_value=(100, 30)):
             code, _flush, _rs = self._run_main(write_ok=True, outbox_count=95, decisions=[])
         self.assertEqual(code, 1)
 
     def test_unsaturated_outbox_keeps_a_run_without_decisions_healthy(self):
-        with patch.object(crowdsec_main, "METRICS_OUTBOX_MAX_ROWS", 100):
+        with patch.object(crowdsec_main, "outbox_limits", return_value=(100, 30)):
             code, _flush, _rs = self._run_main(write_ok=True, outbox_count=5, decisions=[])
         self.assertEqual(code, 0)
 
     def test_saturated_outbox_fails_the_run(self):
         # Once the spool nears its bound the next prune starts discarding points
         # for real, which is the failure that has to become visible.
-        with patch.object(crowdsec_main, "METRICS_OUTBOX_MAX_ROWS", 100):
+        with patch.object(crowdsec_main, "outbox_limits", return_value=(100, 30)):
             code, _flush, run_state = self._run_main(write_ok=False, outbox_count=95)
         self.assertEqual(code, 1)
         self.assertEqual(run_state.call_args_list[-1].args[0]["last_run_exit_code"], "1")
@@ -535,6 +721,25 @@ class MetricsOutboxTest(_TempDbMixin, unittest.TestCase):
         # Still spooled, so the next run retries them.
         self.assertEqual(database.count_metric_points(), 1)
 
+    def test_outbox_read_failure_fails_flush_and_preserves_rows(self):
+        database.spool_metric_points(["old 1"])
+        with (
+            patch.object(metrics, "METRICS_ENABLED", True),
+            patch.object(metrics, "load_metric_points", side_effect=sqlite3.OperationalError("read failed")),
+            patch.object(metrics, "write_points") as write,
+            self.assertRaises(metrics.MetricsOutboxError),
+        ):
+            metrics.flush_points(["new 2"])
+        write.assert_not_called()
+        self.assertEqual(database.count_metric_points(), 2)
+
+    def test_outbox_count_failure_is_not_treated_as_empty(self):
+        with (
+            patch.object(database, "db_read", side_effect=sqlite3.OperationalError("read failed")),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            database.count_metric_points()
+
     def test_successful_write_clears_the_spool(self):
         with (
             patch.object(metrics, "METRICS_ENABLED", True),
@@ -574,8 +779,7 @@ class MetricsOutboxTest(_TempDbMixin, unittest.TestCase):
             conn.execute("UPDATE metrics_outbox SET created_at = datetime('now', '-40 days') WHERE id <= 2")
         with (
             patch.object(metrics, "METRICS_ENABLED", True),
-            patch.object(metrics, "METRICS_OUTBOX_MAX_ROWS", max_rows),
-            patch.object(metrics, "METRICS_OUTBOX_MAX_AGE_DAYS", max_age_days),
+            patch.object(metrics, "outbox_limits", return_value=(max_rows, max_age_days)),
             patch.object(metrics, "write_points", return_value=write_ok) as wp,
         ):
             return wp, metrics.flush_points(["new 1"])
@@ -627,9 +831,13 @@ class QuestDbDedupTest(unittest.TestCase):
     """
 
     def test_no_dedup_declaration_without_keys(self):
-        with patch.object(metrics.httpx, "Client") as client:
+        requests = []
+        client = metrics.build_client(
+            transport=httpx2.MockTransport(lambda r: requests.append(r) or httpx2.Response(200))
+        )
+        with patch.object(metrics, "_CLIENT", client):
             self.assertTrue(metrics.ensure_questdb_table("t", ()))
-        client.assert_not_called()
+        self.assertEqual(requests, [])
 
     def test_dedup_keys_are_tag_columns_only(self):
         """QuestDB upsert keys must be tags; a field key would be rejected."""
@@ -662,14 +870,9 @@ class QuestDbDownsamplingTest(_QuestDbStubMixin, unittest.TestCase):
     VIEW = f"{metrics.QUESTDB_TABLE}_rollup_1h_v1"
 
     def _write(self, fake, *, ttl="365 DAYS", profile="medium"):
+        self.ttl_days = {"365 DAYS": 365, None: None}[ttl]
+        self.downsampling = profile
         self.start_questdb(fake, ttl=ttl)
-        patcher = patch.object(metrics, "QUESTDB_DOWNSAMPLING", profile)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        days = {"365 DAYS": 365, None: None}[ttl]
-        days_patch = patch.object(metrics, "QUESTDB_TTL_DAYS", days)
-        days_patch.start()
-        self.addCleanup(days_patch.stop)
         return metrics.write_points(["a"])
 
     @staticmethod
@@ -703,10 +906,19 @@ class QuestDbDownsamplingTest(_QuestDbStubMixin, unittest.TestCase):
     def _raw_ttl(self, fake):
         return [q for q in fake.queries if q.startswith(f'ALTER TABLE "{self.TABLE}" SET TTL')]
 
-    def test_refresh_lagging_only_this_runs_own_write_still_shortens_the_raw_ttl(self):
+    def test_refresh_lagging_this_runs_own_write_keeps_the_full_raw_ttl(self):
+        fake = _FakeQuestDb()
+        fake.views = [[self.VIEW, self.TABLE, "valid", 4, 4]]
+        # The write commits txn 5; its rows may be older than the raw window and are not aggregated yet.
+        fake.on_write = lambda: fake.views.__setitem__(0, [self.VIEW, self.TABLE, "refreshing", 4, 5])
+        self.assertEqual(self._write(fake), metrics.WriteStatus.OK)
+        self.assertEqual(self._raw_ttl(fake), [f'ALTER TABLE "{self.TABLE}" SET TTL 365 DAYS'])
+
+    def test_refresh_catching_up_with_this_runs_own_write_shortens_the_raw_ttl(self):
         fake = _FakeQuestDb()
         fake.views = [[self.VIEW, self.TABLE, "valid", 4, 4]]
         fake.on_write = lambda: fake.views.__setitem__(0, [self.VIEW, self.TABLE, "refreshing", 4, 5])
+        fake.on_sleep = lambda: fake.views.__setitem__(0, [self.VIEW, self.TABLE, "valid", 5, 5])
         self.assertEqual(self._write(fake), metrics.WriteStatus.OK)
         self.assertEqual(self._warnings(), [])
         self.assertEqual(self._raw_ttl(fake), [f'ALTER TABLE "{self.TABLE}" SET TTL 30 DAYS'])
@@ -720,12 +932,10 @@ class QuestDbDownsamplingTest(_QuestDbStubMixin, unittest.TestCase):
     def test_persistent_lag_escalates_to_a_warning(self):
         fake = _FakeQuestDb()
         fake.views = [[self.VIEW, self.TABLE, "refreshing", 1, 4]]
-        patcher = patch.object(metrics, "_PENDING_RUNS", {})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        for _ in range(metrics._PENDING_WARN_AFTER - 1):
-            self._write(fake)
         self._write(fake)
+        # The client counts consecutive runs, so the same instance must serve all of them.
+        for _ in range(PENDING_WARN_AFTER - 1):
+            metrics.write_points(["a"])
         self.assertIn("consecutive runs", "\n".join(self._warnings()))
 
     def test_null_symbols_in_the_state_row_do_not_trigger_a_new_insert(self):
@@ -764,8 +974,10 @@ class QuestDbGateTest(_QuestDbStubMixin, unittest.TestCase):
         first_write = next(i for i, (kind, _) in enumerate(self.fake.events) if kind == "write")
         before = [value for _, value in self.fake.events[:first_write]]
         create = next(q for q in before if q.startswith("CREATE TABLE"))
-        self.assertTrue(any("DEDUP ENABLE UPSERT KEYS" in q for q in before))
-        self.assertTrue(any("table_columns(" in q for q in before))
+        # A table created with dedup is verified (keys, mode) and never altered.
+        self.assertFalse(any("DEDUP ENABLE" in q for q in self.fake.queries))
+        self.assertTrue(any("table_columns(" in q and "upsertKey" in q for q in before))
+        self.assertTrue(any(q.startswith("SHOW CREATE TABLE") for q in before))
         self.assertIn('"timestamp" TIMESTAMP, "host" SYMBOL, "ip_address" SYMBOL', create)
         self.assertIn('"as_name" SYMBOL) TIMESTAMP("timestamp") PARTITION BY DAY WAL DEDUP UPSERT KEYS(', create)
 
@@ -776,13 +988,22 @@ class QuestDbGateTest(_QuestDbStubMixin, unittest.TestCase):
         self.assertEqual(self.fake.count("CREATE TABLE"), 1)
         self.assertEqual(len(self.fake.writes), 2)
 
-    def test_failed_gate_is_cached_and_never_writes(self):
+    def test_failed_gate_never_writes_and_is_rechecked_only_after_the_negative_window(self):
         self.start_questdb(_FakeQuestDb(dedup=False, exists=True, alter_applies=False))
-        for _ in range(2):
-            with self.assertRaises(metrics.MetricsGateError):
-                metrics.write_points(["a"])
+        now = [0.0]
+        metrics._CLIENT._clock = lambda: now[0]  # the client has no public clock hook in build_client
+        with self.assertRaises(metrics.MetricsGateError):
+            metrics.write_points(["a"])
+        asked = len(self.fake.queries)
+        self.assertGreater(self.fake.count("ALTER TABLE"), 0)
+        with self.assertRaises(metrics.MetricsGateError):
+            metrics.write_points(["a"])
+        self.assertEqual(len(self.fake.queries), asked)  # inside the window the verdict is cached
+        now[0] = NEGATIVE_RECHECK_SECONDS + 1
+        with self.assertRaises(metrics.MetricsGateError):
+            metrics.write_points(["a"])
+        self.assertGreater(len(self.fake.queries), asked)  # afterwards the table is judged again
         self.assertEqual(self.fake.writes, [])
-        self.assertEqual(self.fake.count("CREATE TABLE"), 1)
 
     def test_other_key_set_blocks_the_write(self):
         self.start_questdb(_FakeQuestDb(exists=True, keys=["timestamp", "ip_address"], alter_applies=False))
@@ -831,10 +1052,11 @@ class QuestDbGateTest(_QuestDbStubMixin, unittest.TestCase):
         with (
             patch.object(metrics, "METRICS_BACKEND", "influxdb2"),
             patch.object(metrics, "ensure_questdb_table") as gate,
-            patch.object(metrics, "_post", return_value=httpx.Response(204)),
+            patch.object(metrics, "send_to_influxdb", return_value=True) as send,
             patch.object(metrics, "print_config_info"),
         ):
             self.assertTrue(metrics.write_points(["a"]))
+        send.assert_called_once_with("a")
         gate.assert_not_called()
 
 
@@ -867,7 +1089,7 @@ class QuestDbFlushGateTest(_QuestDbStubMixin, _TempDbMixin, unittest.TestCase):
         self.start_questdb(_FakeQuestDb(exists=True, dedup=False, alter_applies=False))
         database.spool_metric_points(["a", "b", "c"])
         with (
-            patch.object(metrics, "METRICS_OUTBOX_MAX_ROWS", 2),
+            patch.object(metrics, "outbox_limits", return_value=(2, 30)),
             self.assertRaises(metrics.MetricsGateError) as ctx,
         ):
             metrics.flush_points()
@@ -933,7 +1155,7 @@ class QuestDbSnapshotGateTest(_QuestDbStubMixin, unittest.TestCase):
 
 
 class QuestDbVersionGateTest(_QuestDbStubMixin, _TempDbMixin, unittest.TestCase):
-    """Only QuestDB 10.x is supported; anything else writes nothing and keeps the outbox."""
+    """QuestDB older than 10 or an unreadable version writes nothing and keeps the outbox."""
 
     def setUp(self):
         _TempDbMixin.setUp(self)
@@ -947,25 +1169,30 @@ class QuestDbVersionGateTest(_QuestDbStubMixin, _TempDbMixin, unittest.TestCase)
         self.assertTrue(metrics.ensure_questdb_version())
         self.assertEqual(self.fake.count("SELECT build()"), 1)
 
-    def test_other_or_unreadable_versions_are_rejected(self):
-        for info, found in (
-            ("Build Information: QuestDB 9.3.4, JDK 21", "9.3.4"),
-            ("Build Information: QuestDB 11.0.0, JDK 25", "11.0.0"),
-            ("garbage", "unknown"),
-            (None, "unknown"),
+    def test_newer_major_versions_are_accepted(self):
+        self.start_questdb(_FakeQuestDb(build_info="Build Information: QuestDB 11.0.0, JDK 25"))
+        self.assertTrue(metrics.ensure_questdb_version())
+
+    def test_older_or_unreadable_versions_are_rejected(self):
+        for info, reason in (
+            ("Build Information: QuestDB 9.3.4, JDK 21", "QuestDB 9.3.4 is not supported"),
+            ("garbage", "Unrecognized QuestDB build information"),
+            (None, "Unable to read the QuestDB version"),
         ):
             with self.subTest(info=info):
                 self.start_questdb(_FakeQuestDb(build_info=info))
                 self.assertFalse(metrics.ensure_questdb_version())
                 message = self.log.call_args_list[-1].args[1]
-                self.assertIn(f"found {found}, required 10.x; nothing was written", message)
+                self.assertIn("QuestDB version check failed", message)
+                self.assertIn(reason, message)
+                self.assertIn("nothing was written", message)
 
     def test_unreachable_server_is_rejected_after_retries(self):
         fake = _FakeQuestDb()
         fake.exec_fail = lambda query: 503 if query == "SELECT build()" else None
         self.start_questdb(fake)
         self.assertFalse(metrics.ensure_questdb_version())
-        self.assertEqual(fake.count("SELECT build()"), len(metrics._RETRY_BACKOFF_SECONDS) + 1)
+        self.assertEqual(fake.count("SELECT build()"), len(RETRY_BACKOFF_SECONDS) + 1)
 
     def test_flush_keeps_the_outbox_and_writes_nothing_on_a_wrong_version(self):
         self.start_questdb(_FakeQuestDb(build_info="QuestDB 9.0.0"))
@@ -977,7 +1204,7 @@ class QuestDbVersionGateTest(_QuestDbStubMixin, _TempDbMixin, unittest.TestCase)
         self.assertEqual(database.count_metric_points(), 2)
 
     def test_metrics_only_snapshot_refuses_a_wrong_version(self):
-        self.start_questdb(_FakeQuestDb(build_info="QuestDB 11.0.0"))
+        self.start_questdb(_FakeQuestDb(build_info="QuestDB 9.0.0"))
         with (
             patch.object(crowdsec_main, "METRICS_ENABLED", True),
             patch.object(

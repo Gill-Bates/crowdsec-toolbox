@@ -10,10 +10,13 @@ import dns.exception
 import dns.resolver
 
 from .abuse import split_recipients
-from .config import ABUSIX_DNS_LIFETIME, ABUSIX_TIMEOUT
 from .database import get_cached_abuse_contact, set_cached_abuse_contact
 from .dns_utils import get_effective_nameservers
 from .logger import print_abuse_contact_found, print_dns_query
+
+# Per nameserver attempt and per lookup in total; a slow resolver must not hang the run.
+_QUERY_TIMEOUT_S = 3.0
+_LIFETIME_S = 5.0
 
 # ipaddress has no boolean flag for 6to4/Teredo, so detect them by prefix
 _6TO4_NETWORK = ipaddress.IPv6Network("2002::/16")
@@ -33,8 +36,8 @@ def _build_resolver() -> dns.resolver.Resolver:
     """
     resolver = dns.resolver.Resolver(configure=False)
     resolver.nameservers = get_effective_nameservers()
-    resolver.timeout = ABUSIX_TIMEOUT
-    resolver.lifetime = ABUSIX_DNS_LIFETIME
+    resolver.timeout = _QUERY_TIMEOUT_S
+    resolver.lifetime = _LIFETIME_S
     return resolver
 
 

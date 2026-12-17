@@ -13,11 +13,11 @@ container talks to the CrowdSec Local API over the network and therefore needs
 ## Key Files
 | File | Description |
 |------|-------------|
-| `Dockerfile` | `python:3.14-slim`, GeoLite2 baseline from P3TERX's moving download paths, non-root user `app` (uid/gid 10001), `tini` as PID 1 (`ENTRYPOINT ["/usr/bin/tini", "--", "./entrypoint.sh"]`), env defaults, HEALTHCHECK |
+| `Dockerfile` | `libs` stage builds the `gillbates-*` wheels and checks them (compiled and stripped only), the runtime stage installs just those wheels; `python:3.14-slim`, GeoLite2 baseline from P3TERX's moving download paths, non-root user `app` (uid/gid 10001), `tini` as PID 1 (`ENTRYPOINT ["/usr/bin/tini", "--", "./entrypoint.sh"]`), env defaults, HEALTHCHECK |
 | `entrypoint.sh` | Root→`gosu` privilege drop, periodic run loop, background LAPI heartbeat and optional metrics loop treated as required children (death ends the container with exit 1), process-group signal forwarding |
 | `docker-compose.yml` | Hardened service definition on a plain bridge network; deliberately free of site-specific networks and addresses |
 | `settings.env.example` | Template for `./settings.env`; must list every supported variable |
-| `Dockerfile.dockerignore` | Allowlist for the repo-root build context under BuildKit — only `crowdsec-abuse-reporter/pyproject.toml`, `app/`, `run.py`, `docker/entrypoint.sh` get in; `**/tests/` and `**/AGENTS.md` are excluded explicitly as well. The manifest entry must name this tool's own `crowdsec-abuse-reporter/pyproject.toml`; a stale root-level `!pyproject.toml` keeps it out of the context and the pip layer fails with "not found". Legacy (non-BuildKit) builders ignore this file; the root `../../.dockerignore` denylist is the fallback for those |
+| `Dockerfile.dockerignore` | Allowlist for the repo-root build context under BuildKit — only `crowdsec-abuse-reporter/pyproject.toml`, `app/`, `run.py`, `docker/entrypoint.sh` and `.github/scripts/check_private_packages.py` (the `libs` stage's checker) get in; `**/tests/` and `**/AGENTS.md` are excluded explicitly as well. The manifest entry must name this tool's own `crowdsec-abuse-reporter/pyproject.toml`; a stale root-level `!pyproject.toml` keeps it out of the context and the pip layer fails with "not found". Legacy (non-BuildKit) builders ignore this file; the root `../../.dockerignore` denylist is the fallback for those |
 | `.gitignore` | Ignores the local `data/` bind-mount source (`data/*`, except a `.gitkeep`, which the repository does not track) |
 
 ## Subdirectories
@@ -61,15 +61,16 @@ container talks to the CrowdSec Local API over the network and therefore needs
   its `/proc/<pid>/stat` start time. When `METRICS_BACKEND` is set and not
   `none` (same condition as the entrypoint) `/tmp/metrics_heartbeat`, touched
   after each exit-0 metrics snapshot, must be younger than
-  `METRICS_HEARTBEAT_MAX_AGE_SECONDS` (default `10 * METRICS_INTERVAL + 300`).
+  `10 * 60 + 300` seconds (10 snapshot intervals plus a reserve).
   **Limits.** The HEALTHCHECK does no arithmetic on config values: the
   entrypoint derives `main = interval + max jitter + 7200`,
-  `LAPI = API_HEARTBEAT_INTERVAL + 400` and the metrics limit (0 when off) once,
+  `LAPI = 300 + 400` (heartbeat interval plus reserve) and the metrics limit (0 when off) once,
   with `10#` so leading zeros stay decimal, and writes `<main> <api> <metrics>`
   atomically to `/tmp/health_limits` (a missing file means unhealthy; none is
-  written in `RUN_ONCE`). An explicit `HEALTHCHECK_MAX_AGE_SECONDS`,
-  `API_HEARTBEAT_MAX_AGE_SECONDS` or `METRICS_HEARTBEAT_MAX_AGE_SECONDS` wins and
-  is validated as a positive integer up to 31536000. A backend outage therefore only makes the
+  written in `RUN_ONCE`). The limits and the loop intervals are not settings; the
+  removed variables `HEALTHCHECK_MAX_AGE_SECONDS`, `API_HEARTBEAT_MAX_AGE_SECONDS`,
+  `METRICS_HEARTBEAT_MAX_AGE_SECONDS`, `API_HEARTBEAT_INTERVAL` and `METRICS_INTERVAL`
+  only log one WARNING each when still set. A backend outage therefore only makes the
   container `unhealthy`, it never restarts it. All new state lives on the
   `/tmp` tmpfs, not on `/data`.
 - **Supervision.** The LAPI heartbeat loop and the metrics loop are required
@@ -85,7 +86,7 @@ container talks to the CrowdSec Local API over the network and therefore needs
   container is torn down). `tini` (no `-g`) forwards the stop signal to the
   entrypoint only. Long sleeps run as background jobs awaited with `wait -n`,
   because bash defers traps until a foreground command returns.
-- **Restart policy.** The service uses `restart: unless-stopped`. A one-shot
+- **Restart policy.** The service uses `restart: always`. A one-shot
   run must use `docker compose run --rm -e RUN_ONCE=true crowdsec-abuse-reporter`:
   `run` creates the container with restart policy `no` (verified with Compose
   v5.6.1), whereas `RUN_ONCE=true` under `up` would be restarted after every
@@ -104,8 +105,8 @@ The runtime updater in `app/geoip.py` follows the same moving paths.
 ### Scheduling
 `RUN_ONCE=true` runs once and exits. Otherwise the interval comes from
 `RUN_EVERY_HOUR` (hours, takes precedence) or `RUN_INTERVAL` (seconds, default
-21600 = 6 h). When metrics are enabled, a separate `METRICS_INTERVAL` loop
-(default 60 seconds) writes snapshots without sending mail. `METRICS_HEARTBEAT_MAX_AGE_SECONDS` (optional) sets the HEALTHCHECK limit for the last successful snapshot.
+21600 = 6 h). When metrics are enabled, a separate loop
+(fixed 60 seconds) writes snapshots without sending mail; the LAPI heartbeat loop runs every 300 seconds.
 Jitter is automatic, there is no setting: the maximum is `min(interval / 10, 300)`
 seconds. A random start offset of up to that size delays the first run; later runs
 follow the fixed grid `base + k * interval` (no drift from run time), each plus
@@ -123,6 +124,7 @@ Build and deploy commands live in the root `setup.conf` and are the source of tr
 cd <repo root>
 docker buildx build --platform linux/amd64 --pull -f crowdsec-abuse-reporter/docker/Dockerfile \
   --build-arg APP_VERSION=... --build-arg GIT_SHA=... --build-arg BUILD_DATE=... \
+  --secret id=python_libraries_token,env=PYTHON_LIBRARIES_TOKEN \
   -t docker.cirrio.de/crowdsec-abuse-reporter:<version> -t docker.cirrio.de/crowdsec-abuse-reporter:latest --push .
 ```
 The root `setup.conf` reads `APP_VERSION` from this tool's own `pyproject.toml`, resolves

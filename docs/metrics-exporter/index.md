@@ -27,17 +27,17 @@ same data again and the result is identical. See
 
 - A CrowdSec instance whose Local API is reachable over HTTP, plus watcher
   credentials
-- An InfluxDB 2.x write endpoint, or a **QuestDB 10.x** instance with
+- An InfluxDB 2.x write endpoint, or a **QuestDB 10 or newer** instance with
   ILP-over-HTTP enabled (default port `9000`); other QuestDB versions are
   rejected at startup with exit `1`
-- Python 3.14+ with the `default` dependency group of `crowdsec-metrics-exporter/pyproject.toml` installed
+- Python 3.14+ with the `default` dependency group and the `[project].dependencies` (the `gillbates-*` packages) of `crowdsec-metrics-exporter/pyproject.toml` installed, see [Installation](../getting-started/installation.md#crowdsec-metrics-exporter)
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success, including a run that found nothing new to export |
-| `1` | The LAPI fetch or a backend write failed (including a rejected TLS handshake); for QuestDB, the server is not a 10.x release (nothing is written), the deduplication gate could not be verified (nothing is written) or a configured `QUESTDB_TTL` could not be set (the data is kept and not sent again); or the data is incomplete: event details could not be fetched, the alert fetch hit its ceiling, an alert or event has no usable timestamp, or an alert or decision has a missing or invalid `id` and was skipped. Valid records are still exported, but the heartbeat is not refreshed. An invalid timeout setting also exits `1` with a `Config Error` before any fetch |
+| `1` | The LAPI fetch or a backend write failed (including a rejected TLS handshake); for QuestDB, the server is older than QuestDB 10 (nothing is written), the deduplication gate could not be verified (nothing is written) or a configured `QUESTDB_TTL` could not be set (the data is kept and not sent again); or the data is incomplete: event details could not be fetched, the alert fetch hit its ceiling, an alert or event has no usable timestamp, or an alert or decision has a missing or invalid `id` and was skipped. Valid records are still exported, but the heartbeat is not refreshed. An invalid timeout setting also exits `1` with a `Config Error` before any fetch |
 
 `main()` returns the code and `__main__` passes it to `sys.exit()`, so cron and
 the container health check can both detect a failed run.
@@ -86,10 +86,9 @@ and the run exits `1` when either failed.
     The exporter does not follow all of the abuse reporter's conventions, and
     some differences are load-bearing:
 
-    - `app/influxdb.py` uses `requests` with a hardened `TLS12Adapter` built on a
-      `urllib3` SSL context. `app/questdb.py` uses `httpx`. This mix is
-      intentional — "modernising" InfluxDB to httpx would drop the custom
-      cipher and TLS-version handling.
+    - Both backends use the shared `gillbates-*` client
+      packages. The InfluxDB write passes a hardened TLS context (TLS 1.2 to
+      1.3, configured ciphers); the QuestDB write has no such hardening.
     - Importing `app.config` has side effects: it loads `settings.env` at import
       time with `override=True`, so for this tool the file beats an existing
       environment variable.

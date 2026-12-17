@@ -7,8 +7,10 @@
 # LAPI fetch completeness (limit escalation, ceiling) and incomplete event details, over mocked HTTP.
 import io
 
-import httpx
+import httpx2
 import pytest
+from gillbates_crowdsec_lapi_client import LapiClient, LapiCredentials
+from gillbates_logging import version_check
 
 import main
 from app import banner, crowdsec
@@ -17,19 +19,22 @@ from app.version import GIT_SHA, VERSION
 BASE = "http://lapi.test/v1"
 
 
-def _client(handler) -> httpx.Client:
-    return httpx.Client(base_url=BASE, transport=httpx.MockTransport(handler))
+def _client(handler) -> LapiClient:
+    def with_login(request):
+        if request.url.path.endswith("/watchers/login"):
+            return httpx2.Response(200, json={"token": "tok"})
+        return handler(request)
 
-
-@pytest.fixture(autouse=True)
-def _no_sleep(monkeypatch):
-    monkeypatch.setattr(crowdsec.time, "sleep", lambda _seconds: None)
+    return LapiClient(
+        LapiCredentials(BASE, "machine", "secret"),
+        transport=httpx2.MockTransport(with_login),
+        sleep=lambda _seconds: None,
+    )
 
 
 def _patch_lapi(monkeypatch, handler, limit=2, ceiling=100):
-    monkeypatch.setattr(crowdsec, "_build_lapi_client", lambda: _client(handler))
-    monkeypatch.setattr(crowdsec, "_get_lapi_token", lambda _client: "tok")
-    monkeypatch.setattr(crowdsec, "CROWDSEC_ALERT_LIMIT", limit)
+    monkeypatch.setattr(crowdsec, "_build_lapi_client", lambda _timeout: _client(handler))
+    monkeypatch.setattr(crowdsec, "START_ALERT_LIMIT", limit)
     monkeypatch.setattr(crowdsec, "MAX_ALERT_FETCH_LIMIT", ceiling)
 
 
@@ -39,7 +44,7 @@ def test_full_response_escalates_limit_until_shorter_than_limit(monkeypatch):
     def handler(request):
         limit = int(request.url.params["limit"])
         limits.append(limit)
-        return httpx.Response(200, json=[{"id": i} for i in range(min(limit, 25))])
+        return httpx2.Response(200, json=[{"id": i} for i in range(min(limit, 25))])
 
     _patch_lapi(monkeypatch, handler, limit=2, ceiling=1000)
     assert len(crowdsec.get_crowdsec_decisions()) == 25
@@ -53,24 +58,24 @@ def test_transient_retry_emits_one_formatted_warning(monkeypatch, capsys):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            return httpx.Response(503, text="temporary")
-        return httpx.Response(200, json=[])
+            return httpx2.Response(503, text="temporary")
+        return httpx2.Response(200, json=[])
 
     _patch_lapi(monkeypatch, handler, limit=2, ceiling=20)
     assert crowdsec.get_crowdsec_decisions() == []
     warnings = [line for line in capsys.readouterr().err.splitlines() if "LAPI request GET /alerts failed" in line]
     assert len(warnings) == 1
-    assert " | WARNING  | crowdsec_metrics | " in warnings[0]
+    assert " | WARNING  | " in warnings[0]
     assert "503 Service Unavailable" in warnings[0]
 
 
 def _saturated_handler(limits):
     def handler(request):
         if not request.url.path.endswith("/alerts"):
-            return httpx.Response(200, json={"id": 1, "events": [{"meta": []}]})
+            return httpx2.Response(200, json={"id": 1, "events": [{"meta": []}]})
         limit = int(request.url.params["limit"])
         limits.append(limit)
-        return httpx.Response(200, json=[{"id": i, "events": [{}]} for i in range(limit)])
+        return httpx2.Response(200, json=[{"id": i, "events": [{}]} for i in range(limit)])
 
     return handler
 
@@ -84,7 +89,7 @@ def test_saturated_ceiling_raises_incomplete_with_fetched_alerts(monkeypatch, ca
     assert limits == [2, 20]
     warnings = [line for line in capsys.readouterr().err.splitlines() if "maximum fetch limit" in line]
     assert len(warnings) == 1
-    assert " | WARNING  | crowdsec_metrics | " in warnings[0]
+    assert " | WARNING  | " in warnings[0]
 
 
 def test_saturated_ceiling_event_fetch_still_returns_alerts_in_error(monkeypatch):
@@ -176,6 +181,26 @@ def test_banner_uses_colors_only_for_tty_and_prints_build_metadata(monkeypatch):
     assert "v1.2.3 (abcdef0) | by Gill-Bates" in output
 
 
+def test_banner_prints_release_notice_after_the_banner(monkeypatch, capsys):
+    monkeypatch.setattr(version_check, "fetch_latest_version", lambda _repo: "v1.10.0")
+    banner.print_banner("1.9.0", "abcdef012345")
+    out = capsys.readouterr().out
+    url = "https://github.com/Gill-Bates/crowdsec-toolbox/releases/latest"
+    assert out.endswith(f"A new version is available: v1.10.0 (running: v1.9.0) - {url}\n\n")
+    assert "Independent project" in out.split("A new version")[0]
+    monkeypatch.setattr(version_check, "fetch_latest_version", lambda _repo: "v1.9.0")
+    banner.print_banner("1.9.0", "abcdef012345")
+    assert capsys.readouterr().out.endswith("Your version is up to date.\n\n")
+
+
+def test_release_lookup_is_silent_when_unavailable_or_dev(monkeypatch, capsys):
+    banner.print_banner("1.9.0", "abcdef012345")
+    assert capsys.readouterr().out.rstrip(" \n").endswith("not affiliated with CrowdSec")
+    monkeypatch.setattr(version_check, "fetch_latest_version", lambda _repo: pytest.fail("dev build must not fetch"))
+    banner.print_banner("dev", "dev")
+    assert capsys.readouterr().out.rstrip(" \n").endswith("not affiliated with CrowdSec")
+
+
 def test_event_ceiling_exports_partial_events_and_main_exits_1(monkeypatch, main_env):
     sent = main_env(decisions=[_DECISION], events=True)
     partial = [{"id": 1, "start_at": "2026-01-02T03:04:05Z", "events": [{"meta": []}]}]
@@ -191,11 +216,11 @@ def test_event_ceiling_exports_partial_events_and_main_exits_1(monkeypatch, main
 def _detail_handler(failing_ids):
     def handler(request):
         if request.url.path.endswith("/alerts"):
-            return httpx.Response(200, json=[{"id": 1}, {"id": 2}])
+            return httpx2.Response(200, json=[{"id": 1}, {"id": 2}])
         alert_id = int(request.url.path.rsplit("/", 1)[1])
         if alert_id in failing_ids:
-            return httpx.Response(404)
-        return httpx.Response(200, json={"id": alert_id, "events": [{"meta": []}]})
+            return httpx2.Response(404)
+        return httpx2.Response(200, json={"id": alert_id, "events": [{"meta": []}]})
 
     return handler
 
@@ -209,7 +234,7 @@ def test_failed_event_detail_raises_incomplete_with_all_alerts(monkeypatch, caps
     assert "events" not in excinfo.value.alerts[1]
     warnings = [line for line in capsys.readouterr().err.splitlines() if "Failed to fetch detail for alert 2" in line]
     assert len(warnings) == 1
-    assert " | WARNING  | crowdsec_metrics | " in warnings[0]
+    assert " | WARNING  | " in warnings[0]
 
 
 def test_complete_event_details_return_normally(monkeypatch):
@@ -233,8 +258,8 @@ def test_successful_but_incomplete_event_detail_fails_the_fetch(monkeypatch, det
 
     def handler(request):
         if request.url.path.endswith("/alerts"):
-            return httpx.Response(200, json=[summary])
-        return httpx.Response(200, json=detail)
+            return httpx2.Response(200, json=[summary])
+        return httpx2.Response(200, json=detail)
 
     _patch_lapi(monkeypatch, handler, limit=100)
     with pytest.raises(crowdsec.CrowdSecIncompleteFetchError) as excinfo:
@@ -249,8 +274,8 @@ def test_capped_event_list_is_complete(monkeypatch):
 
     def handler(request):
         if request.url.path.endswith("/alerts"):
-            return httpx.Response(200, json=[{"id": 1, "events_count": 50}])
-        return httpx.Response(200, json=detail)
+            return httpx2.Response(200, json=[{"id": 1, "events_count": 50}])
+        return httpx2.Response(200, json=detail)
 
     _patch_lapi(monkeypatch, handler, limit=100)
     assert crowdsec.get_crowdsec_alerts("30m") == [detail]
@@ -266,3 +291,28 @@ def test_incomplete_events_are_still_written_but_run_fails(monkeypatch, sent_pay
     monkeypatch.setattr(main, "build_event_lines", lambda *_a, **_k: (["line"], 0))
     assert main.export_events("host") is False
     assert sent_payloads == ["line"]
+
+
+def test_lapi_client_binds_settings_over_the_credentials_file(monkeypatch, tmp_path):
+    path = tmp_path / "local_api_credentials.yaml"
+    path.write_text("url: http://file:8080\nlogin: file-machine\npassword: file-secret\n", encoding="utf-8")
+    monkeypatch.setattr(crowdsec, "CROWDSEC_LAPI_CREDENTIALS_PATH", str(path))
+    monkeypatch.setattr(crowdsec, "CROWDSEC_LAPI_URL", "http://env:8080")
+    monkeypatch.setattr(crowdsec, "CROWDSEC_LAPI_MACHINE_ID", "")
+    monkeypatch.setattr(crowdsec, "CROWDSEC_LAPI_PASSWORD", "")
+    with crowdsec._build_lapi_client(10.0) as client:
+        credentials = client._credentials
+        assert (credentials.url, credentials.machine_id, credentials.password) == (
+            "http://env:8080",
+            "file-machine",
+            "file-secret",
+        )
+
+
+def test_missing_credentials_fail_with_the_operator_hint(monkeypatch, tmp_path):
+    for name in ("CROWDSEC_LAPI_URL", "CROWDSEC_LAPI_MACHINE_ID", "CROWDSEC_LAPI_PASSWORD"):
+        monkeypatch.setattr(crowdsec, name, "")
+    monkeypatch.setattr(crowdsec, "CROWDSEC_LAPI_CREDENTIALS_PATH", str(tmp_path / "absent.yaml"))
+    with pytest.raises(crowdsec.CrowdSecFetchError) as excinfo, crowdsec._build_lapi_client(10.0) as client:
+        client.login()
+    assert "CROWDSEC_LAPI_MACHINE_ID" in excinfo.value.hint

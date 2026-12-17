@@ -14,6 +14,11 @@ reports.
 5. Records the `(AlertId, IPAddress)` pair in SQLite so the same ban is reported
    **at most once** per source IP.
 
+Alerts from a whitelisted ASN or network are never reported. Besides the manual
+`WHITELISTED_ASN` and `WHITELISTED_NETWORKS` lists, `AUTOWHITELIST` adds the ASN of the
+host's own public IP, so the host does not report itself; see
+[Never-report list](configuration.md#never-report-list).
+
 Because it talks to the LAPI directly, the container needs no access to
 `/var/run/docker.sock`.
 
@@ -54,14 +59,14 @@ each other. Their intervals come from `settings.env`; see
 
 !!! note "Snapshot volume scales with ban duration"
     Each metrics-only run writes one point per active decision, so the point
-    count grows with ban duration divided by `METRICS_INTERVAL`.
+    count grows with ban duration divided by the 60-second snapshot interval.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Normal run. Per-report DNS or send failures still exit 0. |
-| `1` | Hard failure: configuration, GeoIP cold start, database init, LAPI fetch, a database error, metrics lost (outbox and backend both failed, or undelivered points dropped by the outbox bounds), a QuestDB server that is not 10.x, a QuestDB dedup gate that cannot be verified (nothing written, outbox kept), a QuestDB TTL that cannot be applied, or outbox saturation |
+| `1` | Hard failure: configuration, GeoIP cold start, database init, LAPI fetch, a database error, metrics lost (outbox and backend both failed, or undelivered points dropped by the outbox bounds), a QuestDB server that is older than 10, a QuestDB dedup gate that cannot be verified (nothing written, outbox kept), a QuestDB TTL that cannot be applied, or outbox saturation |
 | `130` | Interrupted |
 
 The container entrypoint refreshes `/data/heartbeat` only on exit 0, which is

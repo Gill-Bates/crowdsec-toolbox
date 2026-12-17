@@ -80,7 +80,7 @@ jobs:
         github.event.workflow_run.head_repository.full_name == github.repository &&
         startsWith(github.event.workflow_run.head_branch, 'v')
       )
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       # No explicit ref: on workflow_run the default checkout is the head of the default
@@ -195,7 +195,7 @@ jobs:
   security-scan:
     name: Scan docs dependencies
     needs: [build]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       # No explicit ref, for the same reason as in the build job.
@@ -272,7 +272,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.deploy)
     # A failing dependency scan blocks the deploy, not just the build.
     needs: [build, security-scan]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     # A deploy that is cancelled midway leaves a half-written site, so it never cancels.
     concurrency:
@@ -308,7 +308,7 @@ jobs:
     name: Report failed scheduled run
     needs: [build, security-scan]
     if: ${{ failure() && github.event_name == 'schedule' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read  # checkout of the scripts

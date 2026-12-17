@@ -22,12 +22,9 @@ docker pull giiibates/crowdsec-toolbox:metrics-exporter-latest
 ```
 
 There is no bare `latest` tag — with two tools in one repository it could only
-mean one of them. See [Build Pipelines](../development/pipelines.md#release).
-
-!!! note "The tracked Compose files point elsewhere"
-    They reference `docker.cirrio.de`, the private registry the manual
-    `setup.conf` build pushes to. Change `image:` to the Docker Hub tag above if
-    you want the published image instead.
+mean one of them. Docker Hub keeps only the newest release, so pin
+`<tool>-latest` or the current version tag. See
+[Build Pipelines](../development/pipelines.md#release).
 
 The tracked Compose files pull the moving `latest` image tag rather than
 building locally. Scheduling lives in `settings.env`; Compose does not override
@@ -43,7 +40,7 @@ docker compose down && docker compose pull && docker compose up -d
 
 | Setting | Abuse reporter | Metrics exporter |
 |---|---|---|
-| Restart policy | `unless-stopped` | `unless-stopped` |
+| Restart policy | `always` | `always` |
 | Stop grace period | `180s` | `2m` |
 | Timezone | UTC (no `TZ` setting) | UTC (no `TZ` setting) |
 | Log rotation | `json-file`, `50m` per file, 5 files | `json-file`, `50m` per file, 5 files |
@@ -75,9 +72,19 @@ docker buildx build \
   --build-arg APP_VERSION="$VERSION" \
   --build-arg GIT_SHA="$GIT_SHA" \
   --build-arg BUILD_DATE="$BUILD_DATE" \
+  --secret id=python_libraries_token,env=PYTHON_LIBRARIES_TOKEN \
   -t "docker.cirrio.de/${PROJECT}:latest" \
   --push .
 ```
+
+`PYTHON_LIBRARIES_TOKEN` is a GitHub token with read access to the private
+`Gill-Bates/python-libraries` repository (fine-grained PAT: `Contents: read`). It reaches the
+build only as a BuildKit secret mounted on the one `RUN` of the `libs` stage, which builds every
+`gillbates-*` package from `[project].dependencies` into a wheel and checks it with
+`.github/scripts/check_private_packages.py --require-stripped`: only compiled, stripped modules,
+re-export stubs and licenses are accepted, so a tag that ships plain sources fails the build.
+The runtime stage installs just those wheels; the token, `git` and the compiler never reach it,
+and the token never lands in an `ARG`, `ENV`, layer or the final image.
 
 Substitute `crowdsec-metrics-exporter` for `PROJECT` to build the other image;
 the command is otherwise identical.
@@ -95,7 +102,8 @@ is the single source of truth for the version of both tools.
 
 Each Dockerfile has a neighbouring `Dockerfile.dockerignore` that BuildKit picks
 up automatically. These are **allowlists**: everything is excluded except the
-tool's own manifest, its `app/`, its entry point and its entrypoint script.
+tool's own manifest, its `app/`, its entry point, its entrypoint script and the
+`.github/scripts/check_private_packages.py` checker used by the `libs` stage.
 Secrets, databases, tests, the Grafana dashboards and the sibling tool never
 reach the build context.
 
@@ -116,13 +124,10 @@ deployment defaults.
 | `RUN_ONCE` | `false` | `true` runs once and exits |
 | `RUN_EVERY_HOUR` | `6` for reporter; unset for exporter | Interval in hours; takes precedence over `RUN_INTERVAL` |
 | `RUN_INTERVAL` | `21600` for reporter; `60` for exporter | Interval in seconds |
-| `METRICS_INTERVAL` | `60` (reporter only) | Separate metrics snapshot interval |
-| `API_HEARTBEAT_INTERVAL` | `300` (reporter only) | CrowdSec LAPI heartbeat interval |
 
 In periodic mode, invalid numeric scheduling values stop the entrypoint before
-the scheduled loop starts. The reporter also validates the LAPI heartbeat
-interval and, when metrics are enabled, the metrics interval before starting
-those background loops.
+the scheduled loop starts. Loop timing and health limits are fixed or derived
+from the schedule and are not settings.
 
 ### Automatic jitter
 
@@ -141,7 +146,7 @@ interval plus the maximum jitter, because events could then fall between two run
 
 | Setting | Reporter behavior |
 |---|---|
-| `restart: unless-stopped` | Restarts after any exit, including a dead helper loop (exit `1`) and a Docker daemon restart; a container you stopped stays stopped |
+| `restart: always` | Restarts after any exit, including a dead helper loop (exit `1`); a container you stopped comes back when the Docker daemon restarts |
 | `stop_grace_period: 180s` | Gives an in-flight report time to finish after Docker sends SIGTERM |
 
 `tini` is PID 1 inside the image, so Compose sets no `init: true`. The entrypoint
@@ -152,7 +157,7 @@ manual one-shot run: `run` creates the container with restart policy `no`, where
 `RUN_ONCE=true` under `up` would be restarted after every exit `0`. Do not run a
 one-shot while the service uses the same SQLite data.
 
-The exporter uses the same pattern: `restart: unless-stopped`, `tini` as PID 1, and
+The exporter uses the same pattern: `restart: always`, `tini` as PID 1, and
 `docker compose run --rm -e RUN_ONCE=true crowdsec-metrics-exporter` for one export.
 
 ## Privilege model
@@ -208,7 +213,7 @@ reach:
 
 - the CrowdSec LAPI (both tools)
 - the SMTP server and the Abusix DNS zone (abuse reporter)
-- InfluxDB 2.x or QuestDB 10.x (exporter, and the reporter when metrics are enabled); any other QuestDB version makes the run exit `1`
+- InfluxDB 2.x or QuestDB 10 or newer (exporter, and the reporter when metrics are enabled); an older QuestDB version makes the run exit `1`
 
 If CrowdSec runs in a separate Compose project, connect both projects to a
 shared external Docker network or set `CROWDSEC_LAPI_URL` to an address reachable

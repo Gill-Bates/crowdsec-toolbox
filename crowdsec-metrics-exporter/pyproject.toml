@@ -1,23 +1,31 @@
 [project]
 name = "crowdsec-metrics-exporter"
-version = "1.0.3"
+version = "1.1.0"
 description = "CrowdSec decisions to InfluxDB 2.x or QuestDB time series"
-license = "MIT"
+license = "MPL-2.0"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.14,<3.15"
+# Not a group: the shared gillbates-* packages are real runtime dependencies of the distribution
+# metadata. They come from tags of the private python-libraries repository, so installing it
+# needs git and read access (no credentials belong in this file; see docs/development/setup.md).
+# Installers that only read the `default` group must also install this list.
+dependencies = [
+    "gillbates-crowdsec-lapi-client @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-crowdsec-lapi-client-v0.2.0#subdirectory=packages/crowdsec-lapi-client",
+    "gillbates-influxdb-client @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-influxdb-client-v0.15.1#subdirectory=packages/influxdb-client",
+    "gillbates-logging @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-logging-v0.14.2#subdirectory=packages/logging",
+    "gillbates-questdb-client @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-questdb-client-v0.17.1#subdirectory=packages/questdb-client",
+    "gillbates-shutdown-handler @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-shutdown-handler-v0.14.1#subdirectory=packages/shutdown-handler",
+]
 
 [dependency-groups]
-# Runtime dependencies for metrics exporter
-default = [
-    "httpx==0.28.1",
-    "requests==2.34.2",
-    "urllib3==2.8.0",
-]
+# Runtime dependencies for metrics exporter: only the gillbates-* packages (httpx2 comes with them)
+default = []
 # Development dependencies (testing, linting). Pinned on purpose: none of it ships in
 # an image, so a ruff release that changes its rules must not fail CI on untouched code.
 dev = [
+    "httpx2==2.18.1",
     "pytest==9.2.0",
-    "ruff==0.17.6",
+    "ruff==0.17.8",
 ]
 
 [tool.pytest.ini_options]
@@ -34,5 +42,3 @@ extend = "../ruff.toml"
 
 # The run summary is printed to the console on purpose.
 "main.py" = ["T201"]
-# Identifiers come from validated configuration and go through the quoting helpers.
-"app/questdb.py" = ["S608"]

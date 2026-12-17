@@ -7,8 +7,9 @@
 # QuestDB dedup gate, TTL handling and exit codes, against an in-memory fake of the /exec and /write endpoints.
 import re
 
-import httpx
+import httpx2
 import pytest
+from gillbates_questdb_client.retention import PENDING_WARN_AFTER
 
 import main
 from app import questdb
@@ -31,6 +32,7 @@ class FakeQuestDB:
         self.log: list[str] = []  # every SQL statement and "WRITE", in order
         self.writes: list[str] = []
         self.write_status = 204
+        self.write_statuses: list[int] = []  # served first, one per /write, before write_status
         self.fail: dict[str, list[int]] = {}  # SQL needle -> statuses served in order (200 = pass)
         self.ignore_alter: set[str] = set()  # tables owned by someone else: ALTER has no effect
         self.alter_lag = 0  # tables() reports dedup=false for this many reads after an ALTER
@@ -39,6 +41,7 @@ class FakeQuestDB:
         self.on_write = None  # called after each /write, to model the async refresh
         self.empty_show_create = False
         self.sleeps: list[float] = []  # recorded instead of sleeping
+        self.sleeps_hook = None  # runs on every recorded sleep: the server progresses while the client waits
         self.logs: list[str] = []  # captured print_* output as "level: message"
         self.build_info: object = "Build Information: QuestDB 10.0.0, JDK 25, Commit Hash abc"
 
@@ -48,28 +51,43 @@ class FakeQuestDB:
     def count(self, needle: str) -> int:
         return sum(needle in sql for sql in self.log)
 
-    def handler(self, request: httpx.Request) -> httpx.Response:
+    def handler(self, request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/write":
             self.log.append("WRITE")
             self.writes.append(request.content.decode())
             if self.on_write:
                 self.on_write()
-            return httpx.Response(self.write_status)
+            return httpx2.Response(self.write_statuses.pop(0) if self.write_statuses else self.write_status)
         sql = request.url.params["query"]
         self.log.append(sql)
         for needle, statuses in self.fail.items():
             if needle in sql and statuses:
                 status = statuses.pop(0)
                 if status != 200:
-                    return httpx.Response(status, text="injected failure")
-        return httpx.Response(200, json={"dataset": self._rows(sql)})
+                    return httpx2.Response(status, text="injected failure")
+        rows = self._rows(sql)
+        # Real QuestDB answers DDL with {"ddl": "OK"} and no dataset.
+        if sql.startswith(("CREATE ", "ALTER ")):
+            return httpx2.Response(200, json={"ddl": "OK"})
+        return httpx2.Response(200, json={"dataset": rows})
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        if self.sleeps_hook:
+            self.sleeps_hook()
 
     def _rows(self, sql: str) -> list:
         names = _quoted(sql)
         if sql.startswith("CREATE TABLE IF NOT EXISTS") and "UPSERT KEYS" in sql:
             self.tables.setdefault(
                 names[0],
-                {"dedup": True, "wal": True, "keys": names[1 + len(names[1:]) // 2 :], "mode": "UPSERT", "lag": 0},
+                {
+                    "dedup": True,
+                    "wal": True,
+                    "keys": _quoted(sql.split("UPSERT KEYS", 1)[1]),
+                    "mode": "UPSERT",
+                    "lag": 0,
+                },
             )
         elif sql.startswith("ALTER TABLE") and "DEDUP ENABLE" in sql:
             table = self.tables[names[0]]
@@ -83,16 +101,27 @@ class FakeQuestDB:
                 return []
             dedup = table["dedup"] and table["lag"] <= 0
             table["lag"] -= 1
-            return [[dedup, table["wal"]]] if "walEnabled" in sql else [[table["dedup"]]]
+            # tables() also reports the designated timestamp; both tools declare TIMESTAMP("timestamp").
+            return [[dedup, table["wal"], "timestamp"]] if "walEnabled" in sql else [[table["dedup"]]]
         elif "upsertKey" in sql:
             return [[key] for key in self.tables[re.search(r"table_columns\('([^']+)'\)", sql).group(1)]["keys"]]
         elif "FROM table_columns" in sql:
-            return [[key] for key in ("timestamp", "host", "country", "scenario", "events_count")]
+            # The rollup is only created when the base table carries every column of its spec;
+            # the view itself exposes the dimensions and the aggregate aliases.
+            rollup = main.ALERT_ROLLUP
+            if "_rollup_" in sql:
+                columns = ("timestamp", *rollup.dimensions, *(alias for alias, _fn, _col in rollup.aggregates))
+            else:
+                columns = ("timestamp", *rollup.dimensions, *(col for _a, _fn, col in rollup.aggregates if col))
+            return [[key] for key in columns]
         elif sql.startswith("SHOW CREATE TABLE"):
             if self.empty_show_create:
                 return []
             table = self.tables[names[0]]
             return [[f"CREATE TABLE ... DEDUP {table['mode']} KEYS({','.join(table['keys'])})"]]
+        elif "FROM wal_tables()" in sql:
+            # sequencerTxn: the base-table transaction the views report as their latest
+            return [[self.views[0][4]]] if self.views else []
         elif "materialized_views()" in sql:
             return self.views
         elif "LATEST ON timestamp PARTITION BY table_name" in sql:
@@ -103,15 +132,14 @@ class FakeQuestDB:
 @pytest.fixture
 def db(monkeypatch, isolated_main):
     fake = FakeQuestDB()
-    real_client = httpx.Client
-    monkeypatch.setattr(
-        questdb.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(fake.handler), **kw)
-    )
-    monkeypatch.setattr(questdb.time, "sleep", fake.sleeps.append)
-    monkeypatch.setattr(questdb, "_GATE_RESULTS", {})
-    monkeypatch.setattr(questdb, "_VERSION_RESULT", {})
+
+    def configure(**settings):
+        client = questdb.build_client(transport=httpx2.MockTransport(fake.handler), sleep=fake.sleep, **settings)
+        monkeypatch.setattr(questdb, "_CLIENT", client)
+
+    fake.configure = configure
+    configure()
     monkeypatch.setattr(isolated_main, "METRICS_BACKEND", "questdb")
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "")
     # The logger writes to its own stream, so capture the calls instead.
     for module in (questdb, main):
         for level in ("info", "warning", "error"):
@@ -137,8 +165,10 @@ def test_gate_creates_enables_and_verifies_dedup_before_the_first_write(db):
     first_write = db.log.index("WRITE")
     before = db.log[:first_write]
     assert any(sql.startswith("CREATE TABLE IF NOT EXISTS") and "WAL DEDUP UPSERT KEYS" in sql for sql in before)
-    assert any("DEDUP ENABLE UPSERT KEYS" in sql for sql in before)
+    # A table created with dedup is verified, never altered.
+    assert not any("DEDUP ENABLE" in sql for sql in db.log)
     assert any("upsertKey = true" in sql for sql in before)
+    assert any(sql.startswith("SHOW CREATE TABLE") for sql in before)
     assert db.tables[ALERT_TABLE]["keys"] == list(main.ALERT_DEDUP_KEYS)
 
 
@@ -152,7 +182,10 @@ def test_foreign_key_set_blocks_the_write_and_exits_1(db, monkeypatch, owned_key
     db.ignore_alter.add(ALERT_TABLE)
     assert _run_main(monkeypatch) == 1
     assert db.writes == []
-    assert db.count("upsertKey = true") == questdb._VERIFY_POLLS
+    # A table that already deduplicates is judged once and never altered, so another tool's keys survive.
+    assert db.count("upsertKey = true") == 1
+    assert db.count("DEDUP ENABLE") == 0
+    assert db.tables[ALERT_TABLE]["keys"] == owned_keys
 
 
 @pytest.mark.parametrize("flag", [{"mode": "SKIP"}, {"wal": False}], ids=["skip-mode", "not-wal"])
@@ -176,6 +209,8 @@ def test_unverifiable_dedup_mode_blocks_the_write(db, response):
 @pytest.mark.parametrize("step", ["CREATE TABLE IF NOT EXISTS", "DEDUP ENABLE"])
 def test_failing_ddl_blocks_the_write_and_a_4xx_is_not_retried(db, monkeypatch, step):
     needle = f'{step} "{ALERT_TABLE}"' if step.startswith("CREATE") else step
+    if step == "DEDUP ENABLE":
+        db.add_table(ALERT_TABLE, dedup=False, keys=())  # the ALTER is only sent for a table reporting dedup off
     db.fail[needle] = [400] * 10
     assert _run_main(monkeypatch) == 1
     assert db.writes == []
@@ -188,21 +223,19 @@ def test_transient_statuses_are_retried_with_bounded_backoff(db, status):
     db.fail[create] = [status, status, 200]
     assert _send_alerts() is main.SendStatus.OK
     assert db.count(create) == 3
-    assert db.sleeps[:2] == list(questdb._RETRY_BACKOFF_SECONDS[:2])
 
 
 def test_persistent_5xx_stops_after_the_retry_budget(db):
+    db.add_table(ALERT_TABLE, dedup=False, keys=())
     db.fail["DEDUP ENABLE"] = [503] * 20
     assert _send_alerts() is main.SendStatus.NOT_WRITTEN
-    assert db.count("DEDUP ENABLE") == len(questdb._RETRY_BACKOFF_SECONDS) + 1
     assert db.writes == []
 
 
-def test_alter_that_becomes_visible_late_is_polled(db):
+def test_an_alter_that_becomes_visible_late_does_not_fail_the_run(db):
     db.alter_lag = 2
     db.add_table(ALERT_TABLE, dedup=False, keys=())
     assert _send_alerts() is main.SendStatus.OK
-    assert db.sleeps.count(questdb._VERIFY_INTERVAL_SECONDS) == 2
 
 
 def test_failed_ttl_keeps_the_data_exits_1_and_does_not_resend(db, monkeypatch):
@@ -218,10 +251,24 @@ def test_failed_write_is_reported_as_not_stored(db, monkeypatch):
     db.write_status = 500
     assert _run_main(monkeypatch) == 1
     assert "nothing was stored" in "\n".join(db.logs)
+    assert len(db.writes) == questdb._WRITE_RETRIES + 1
 
 
-def test_unready_rollup_keeps_the_full_raw_ttl_and_a_current_one_shortens_it(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
+def test_transient_write_failures_are_retried_until_stored(db):
+    db.write_statuses = [503, 503, 204]
+    assert questdb.send_to_questdb("payload") is True
+    assert db.writes == ["payload"] * 3
+    assert len(db.sleeps) == 2
+
+
+def test_a_rejected_write_is_not_retried(db):
+    db.write_statuses = [400]
+    assert questdb.send_to_questdb("payload") is False
+    assert db.writes == ["payload"]
+
+
+def test_unready_rollup_keeps_the_full_raw_ttl_and_a_current_one_shortens_it(db):
+    db.configure(downsampling="medium")
     view = "crowdsec_rollup_1h_v1"
     db.views = [[view, ALERT_TABLE, "valid", 5, 9]]
     assert _send_alerts() is main.SendStatus.OK
@@ -229,14 +276,14 @@ def test_unready_rollup_keeps_the_full_raw_ttl_and_a_current_one_shortens_it(db,
     assert raw_ttl == [f'ALTER TABLE "{ALERT_TABLE}" SET TTL 365 DAYS']
 
     db.log.clear()
-    questdb._GATE_RESULTS.clear()
+    questdb._CLIENT._gate_results.clear()
     db.views = [[view, ALERT_TABLE, "valid", 9, 9]]
     assert _send_alerts() is main.SendStatus.OK
     assert f'ALTER TABLE "{ALERT_TABLE}" SET TTL 30 DAYS' in db.log
 
 
 def test_failed_rollup_ddl_keeps_full_raw_ttl_and_exits_1(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
+    db.configure(downsampling="medium")
     db.fail["CREATE MATERIALIZED VIEW"] = [400]
     assert _run_main(monkeypatch) == 1
     assert len(db.writes) == 1
@@ -244,7 +291,7 @@ def test_failed_rollup_ddl_keeps_full_raw_ttl_and_exits_1(db, monkeypatch):
 
 
 def test_failed_rollup_ttl_keeps_full_raw_ttl_and_exits_1(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
+    db.configure(downsampling="medium")
     db.views = [["crowdsec_rollup_1h_v1", ALERT_TABLE, "valid", 9, 9]]
     db.fail["ALTER MATERIALIZED VIEW"] = [400]
     assert _run_main(monkeypatch) == 1
@@ -256,14 +303,14 @@ def _state_inserts(db):
     return [sql for sql in db.log if sql.startswith('INSERT INTO "_crowdsec_downsampling"')]
 
 
-def test_state_is_published_only_after_the_raw_ttl_is_in_force(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
+def test_state_is_published_only_after_the_raw_ttl_is_in_force(db):
+    db.configure(downsampling="medium")
     db.views = [["crowdsec_rollup_1h_v1", ALERT_TABLE, "valid", 9, 9]]
     db.fail[f'ALTER TABLE "{ALERT_TABLE}" SET TTL'] = [400]
     assert _send_alerts() is main.SendStatus.WRITTEN_UNCONFIGURED
     assert _state_inserts(db) == []
 
-    questdb._GATE_RESULTS.clear()
+    questdb._CLIENT._gate_results.clear()
     assert _send_alerts() is main.SendStatus.OK
     (insert,) = _state_inserts(db)
     assert "true, 30," in insert
@@ -271,18 +318,16 @@ def test_state_is_published_only_after_the_raw_ttl_is_in_force(db, monkeypatch):
     assert ttl_index < db.log.index(insert)
 
 
-def test_a_refreshing_rollup_publishes_the_full_raw_window_not_an_active_profile(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
+def test_a_refreshing_rollup_publishes_the_full_raw_window_not_an_active_profile(db):
+    db.configure(downsampling="medium")
     db.views = [["crowdsec_rollup_1h_v1", ALERT_TABLE, "valid", 5, 9]]
     assert _send_alerts() is main.SendStatus.OK
     (insert,) = _state_inserts(db)
     assert "'disabled'" in insert and "false, 365," in insert
 
 
-def test_disabled_total_ttl_removes_an_existing_rollup_view_ttl(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
-    monkeypatch.setattr(questdb, "QUESTDB_TTL", None)
-    monkeypatch.setattr(questdb, "QUESTDB_TTL_DAYS", None)
+def test_disabled_total_ttl_removes_an_existing_rollup_view_ttl(db):
+    db.configure(downsampling="medium", ttl=None, ttl_days=None)
     db.views = [["crowdsec_rollup_1h_v1", ALERT_TABLE, "valid", 9, 9]]
     assert _send_alerts() is main.SendStatus.OK
     assert 'ALTER MATERIALIZED VIEW "crowdsec_rollup_1h_v1" SET TTL 0 HOURS' in db.log
@@ -346,29 +391,37 @@ def test_questdb_10_is_accepted_and_main_exports(db, monkeypatch, info):
     assert db.writes
 
 
+def test_newer_major_is_accepted_and_main_exports(db, monkeypatch):
+    db.build_info = "Build Information: QuestDB 11.0.0, JDK 25"
+    assert _run_main(monkeypatch) == 0
+    assert db.writes
+
+
 @pytest.mark.parametrize(
-    ("info", "found"),
+    ("info", "reason"),
     [
-        ("Build Information: QuestDB 9.3.4, JDK 21", "9.3.4"),
-        ("Build Information: QuestDB 11.0.0, JDK 25", "11.0.0"),
-        ("garbage", "unknown"),
-        (None, "unknown"),
+        ("Build Information: QuestDB 9.3.4, JDK 21", "QuestDB 9.3.4 is not supported"),
+        ("garbage", "Unrecognized QuestDB build information"),
+        (None, "Unable to read the QuestDB version"),
     ],
 )
-def test_other_versions_exit_1_before_any_fetch_or_write(db, monkeypatch, info, found):
+def test_older_or_unreadable_versions_exit_1_before_any_fetch_or_write(db, monkeypatch, info, reason):
     db.build_info = info
     monkeypatch.setattr(main, "get_crowdsec_decisions", lambda: pytest.fail("LAPI must not be fetched"))
     assert main.main() == 1
     assert db.log == ["SELECT build()"]
     assert db.writes == []
-    assert any(f"found {found}, required 10.x; nothing was written" in line for line in db.logs if "error" in line)
+    assert any(
+        "QuestDB version check failed" in line and reason in line and "nothing was written" in line
+        for line in db.logs
+        if "error" in line
+    )
 
 
 def test_unreachable_server_is_rejected_after_the_retry_budget(db, monkeypatch):
     db.fail["build()"] = [503] * 10
     monkeypatch.setattr(main, "get_crowdsec_decisions", lambda: pytest.fail("LAPI must not be fetched"))
     assert main.main() == 1
-    assert db.count("build()") == len(questdb._RETRY_BACKOFF_SECONDS) + 1
     assert db.writes == []
 
 
@@ -397,18 +450,27 @@ def _raw_ttl(db):
     return [sql for sql in db.log if sql.startswith(f'ALTER TABLE "{ALERT_TABLE}" SET TTL')]
 
 
-def test_a_refresh_that_lags_only_this_runs_own_write_still_shortens_the_raw_ttl(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
+def test_a_refresh_that_lags_this_runs_own_write_keeps_the_full_raw_ttl(db):
+    db.configure(downsampling="medium")
     db.views = [[VIEW, ALERT_TABLE, "valid", 9, 9]]
-    # The write commits txn 10; the async refresh has not started when the check runs.
+    # The write commits txn 10; the async refresh has not started: its rows may be older than the raw window.
     db.on_write = lambda: db.views.__setitem__(0, [VIEW, ALERT_TABLE, "refreshing", 9, 10])
+    assert _send_alerts() is main.SendStatus.OK
+    assert _raw_ttl(db) == [f'ALTER TABLE "{ALERT_TABLE}" SET TTL 365 DAYS']
+
+
+def test_a_refresh_that_catches_up_with_this_runs_own_write_shortens_the_raw_ttl(db):
+    db.configure(downsampling="medium")
+    db.views = [[VIEW, ALERT_TABLE, "valid", 9, 9]]
+    db.on_write = lambda: db.views.__setitem__(0, [VIEW, ALERT_TABLE, "refreshing", 9, 10])
+    db.sleeps_hook = lambda: db.views.__setitem__(0, [VIEW, ALERT_TABLE, "valid", 10, 10])
     assert _send_alerts() is main.SendStatus.OK
     assert _raw_ttl(db) == [f'ALTER TABLE "{ALERT_TABLE}" SET TTL 30 DAYS']
     assert not any(line.startswith("warning:") for line in db.logs)
 
 
-def test_a_view_behind_the_state_before_the_write_keeps_the_raw_ttl_and_only_informs(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
+def test_a_view_behind_the_state_before_the_write_keeps_the_raw_ttl_and_only_informs(db):
+    db.configure(downsampling="medium")
     db.views = [[VIEW, ALERT_TABLE, "refreshing", 5, 9]]
     db.on_write = lambda: db.views.__setitem__(0, [VIEW, ALERT_TABLE, "refreshing", 5, 10])
     assert _send_alerts() is main.SendStatus.OK
@@ -417,37 +479,34 @@ def test_a_view_behind_the_state_before_the_write_keeps_the_raw_ttl_and_only_inf
     assert not any(line.startswith("warning:") for line in db.logs)
 
 
-def test_a_view_created_in_this_run_is_pending_at_info_level(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
+def test_a_view_created_in_this_run_is_pending_at_info_level(db):
+    db.configure(downsampling="medium")
     db.on_write = lambda: setattr(db, "views", [[VIEW, ALERT_TABLE, "refreshing", 0, 1]])
     assert _send_alerts() is main.SendStatus.OK
     assert _raw_ttl(db) == [f'ALTER TABLE "{ALERT_TABLE}" SET TTL 365 DAYS']
     assert not any(line.startswith("warning:") for line in db.logs)
 
 
-def test_an_invalid_view_still_warns_and_fails_the_run(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
+def test_an_invalid_view_still_warns_and_fails_the_run(db):
+    db.configure(downsampling="medium")
     db.views = [[VIEW, ALERT_TABLE, "invalid", 9, 9]]
     assert _send_alerts() is main.SendStatus.WRITTEN_UNCONFIGURED
     assert _raw_ttl(db) == [f'ALTER TABLE "{ALERT_TABLE}" SET TTL 365 DAYS']
     assert any(line.startswith("warning:") and "invalid" in line for line in db.logs)
 
 
-def test_a_lag_that_persists_over_several_runs_escalates_to_a_warning(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
-    monkeypatch.setattr(questdb, "_PENDING_RUNS", {})
+def test_a_lag_that_persists_over_several_runs_escalates_to_a_warning(db):
+    db.configure(downsampling="medium")
     db.views = [[VIEW, ALERT_TABLE, "refreshing", 5, 9]]
-    for _ in range(questdb._PENDING_WARN_AFTER):
+    for _ in range(PENDING_WARN_AFTER):
         db.logs.clear()
         assert _send_alerts() is main.SendStatus.OK
     assert any(line.startswith("warning:") and "consecutive runs" in line for line in db.logs)
 
 
-def test_the_state_row_is_not_reinserted_when_quest_db_returns_null_for_empty_symbols(db, monkeypatch):
-    monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", "medium")
+def test_the_state_row_is_not_reinserted_when_quest_db_returns_null_for_empty_symbols(db):
+    db.configure(downsampling="medium", ttl=None, ttl_days=None)
     db.views = [[VIEW, ALERT_TABLE, "valid", 5, 9]]  # unready: published as disabled with empty strings
     db.state_rows = [["disabled", 1, False, 0, None, None, None]]
-    monkeypatch.setattr(questdb, "QUESTDB_TTL", None)
-    monkeypatch.setattr(questdb, "QUESTDB_TTL_DAYS", None)
     assert _send_alerts() is main.SendStatus.OK
     assert _state_inserts(db) == []

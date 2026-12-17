@@ -11,12 +11,12 @@ Two files must **both** be fresh, and the helper loops must be alive:
 
 | File | Written by | Staleness limit |
 |---|---|---|
-| `/data/heartbeat` | The entrypoint, only after an exit-0 main run | `HEALTHCHECK_MAX_AGE_SECONDS`, default `run interval + max jitter + 7200` (`28800` at the 6 h default) |
-| `/data/api_heartbeat` | `python -m app.heartbeat` in the background loop | `API_HEARTBEAT_MAX_AGE_SECONDS`, default `API_HEARTBEAT_INTERVAL + 400` (`700` at the default) |
+| `/data/heartbeat` | The entrypoint, only after an exit-0 main run | `run interval + max jitter + 7200` (`28800` at the 6 h default) |
+| `/data/api_heartbeat` | `python -m app.heartbeat` in the background loop | `LAPI heartbeat interval (300) + 400`, i.e. `700` |
 
 The entrypoint derives all limits once at start and writes them to
 `/tmp/health_limits`; the check reads that file, and a missing file means
-`unhealthy`. An explicitly set `*_MAX_AGE_SECONDS` replaces the derived value.
+`unhealthy`. The limits are not configurable.
 
 In addition the check verifies that the background loops are running. Each loop
 records `<pid> <start time>` in a pid file on the `/tmp` tmpfs; the check fails when
@@ -26,7 +26,7 @@ the process is gone, a zombie, or has a different start time (a reused pid):
 |---|---|---|
 | `/tmp/api_heartbeat.pid` | LAPI heartbeat | always |
 | `/tmp/metrics.pid` | Metrics snapshots | only when `METRICS_BACKEND` is set and not `none` |
-| `/tmp/metrics_heartbeat` | Metrics snapshots | touched after each successful snapshot; must be younger than `METRICS_HEARTBEAT_MAX_AGE_SECONDS` (optional, default `10 * METRICS_INTERVAL + 300`, i.e. `900` at the default interval of `60`) |
+| `/tmp/metrics_heartbeat` | Metrics snapshots | touched after each successful snapshot; must be younger than `10 * snapshot interval (60) + 300`, i.e. `900` |
 
 A metrics backend outage therefore only turns the container `unhealthy`; it never
 restarts it. A loop that **dies** is different: the entrypoint logs an `ERROR`
@@ -39,7 +39,7 @@ Check parameters: `--interval=5m --timeout=10s --start-period=7m --retries=3`.
 The two files answer different questions. The main heartbeat says "processing
 completed successfully at some point within the reporting interval", which for a
 six-hour schedule is necessarily a coarse signal. The LAPI heartbeat runs every
-`API_HEARTBEAT_INTERVAL` seconds (default `300`) and detects a prolonged LAPI
+300 seconds and detects a prolonged LAPI
 outage *between* main runs, long before the main heartbeat would go stale.
 
 The entrypoint removes the persisted main heartbeat at container startup, so a
@@ -80,11 +80,11 @@ One file:
 
 | File | Written by | Staleness limit |
 |---|---|---|
-| `/tmp/state/heartbeat` | The entrypoint, only after `main.py` exits `0` | `HEALTHCHECK_MAX_AGE_SECONDS`, default `max(900, run interval + max jitter + 300)` (`900`, 15 min, at the 60 s default) |
+| `/tmp/state/heartbeat` | The entrypoint, only after `main.py` exits `0` | `max(900, run interval + max jitter + 300)` (`900`, 15 min, at the 60 s default) |
 
 Check parameters: `--interval=5m --timeout=10s --start-period=3m --retries=3`.
 
-`main.py` exits `1` when the LAPI fetch or a backend write fails (including a QuestDB server that is not 10.x, an unverifiable QuestDB dedup gate or a TTL that cannot be set), so
+`main.py` exits `1` when the LAPI fetch or a backend write fails (including a QuestDB server older than 10, an unverifiable QuestDB dedup gate or a TTL that cannot be set), so
 the container turns unhealthy once exports keep failing past the staleness limit.
 
 ### The heartbeat lives on tmpfs deliberately
@@ -94,7 +94,7 @@ configurable, because there is nothing to relocate.
 
 !!! note "A restarted container is unhealthy until its first successful export"
     That is intentional. Previously a stale heartbeat on persistent storage could
-    mask a broken start for up to `HEALTHCHECK_MAX_AGE_SECONDS`. The
+    mask a broken start for up to the staleness limit. The
     `--start-period` covers the legitimate startup window instead.
 
 ## Interpreting an unhealthy container
@@ -102,9 +102,9 @@ configurable, because there is nothing to relocate.
 | Symptom | Likely cause |
 |---|---|
 | Unhealthy shortly after start | Still inside `--start-period`, or the first run has not succeeded yet |
-| Exporter unhealthy after ~15 min | LAPI unreachable, a TLS handshake rejected, QuestDB not 10.x, QuestDB dedup unverified, or backend writes rejected |
+| Exporter unhealthy after ~15 min | LAPI unreachable, a TLS handshake rejected, QuestDB older than 10, QuestDB dedup unverified, or backend writes rejected |
 | Reporter unhealthy on the API heartbeat only | LAPI outage; main processing may still be fine |
 | Reporter unhealthy on both | Main runs are failing hard — check configuration and the database |
-| Reporter unhealthy with metrics enabled, heartbeats fresh | Metrics backend unreachable: no snapshot succeeded within `METRICS_HEARTBEAT_MAX_AGE_SECONDS` |
+| Reporter unhealthy with metrics enabled, heartbeats fresh | Metrics backend unreachable: no snapshot succeeded within its staleness limit |
 
 See [Troubleshooting](../troubleshooting.md) for the diagnostic steps.

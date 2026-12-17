@@ -13,7 +13,7 @@
   <a href="https://github.com/Gill-Bates/crowdsec-toolbox/releases"><img src="https://img.shields.io/github/v/release/Gill-Bates/crowdsec-toolbox?logo=github&logoColor=white" alt="GitHub Release"></a>
   <a href="https://hub.docker.com/r/giiibates/crowdsec-toolbox"><img src="https://img.shields.io/docker/pulls/giiibates/crowdsec-toolbox?logo=docker&logoColor=white" alt="Docker Pulls"></a>
   <a href="https://hub.docker.com/r/giiibates/crowdsec-toolbox"><img src="https://img.shields.io/badge/Platform-linux%2Famd64%20%7C%20linux%2Farm64-lightgrey?logo=linux&logoColor=white" alt="Supported Platforms"></a>
-  <a href="../LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License"></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MPL%202.0-green" alt="License: MPL-2.0"></a>
 </p>
 
 <p align="center">
@@ -36,7 +36,9 @@ directly.
   never reported twice, even across a crash.
 - **GeoIP enrichment.** GeoLite2 City and ASN data ships with the image, so
   reporting works from the first run.
-- **Optional metrics.** Export report outcomes to InfluxDB 2.x or QuestDB 10.x
+- **Never reports itself.** `AUTOWHITELIST` detects the host's own public IP, looks up its
+  ASN and skips alerts from it; `WHITELISTED_ASN` and `WHITELISTED_NETWORKS` add manual entries.
+- **Optional metrics.** Export report outcomes to InfluxDB 2.x or QuestDB 10+
   (other QuestDB versions are rejected with exit `1`) without duplicating report data.
 - **Ready-made Grafana dashboard.** Import it and see delivery status and
   origin countries immediately.

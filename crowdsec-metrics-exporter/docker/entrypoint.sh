@@ -90,7 +90,10 @@ run_once() {
     # step failed, or the data is incomplete, so the heartbeat only advances
     # after a fully successful run.
     if [ "$rc" -eq 0 ]; then
-        touch "$STATE_DIR/heartbeat"
+        if ! touch "$STATE_DIR/heartbeat"; then
+            log ERROR entrypoint "cannot update the heartbeat in $STATE_DIR"
+            return 1
+        fi
     else
         log WARNING entrypoint "main.py exited non-zero (rc=$rc); heartbeat not updated"
     fi
@@ -102,7 +105,6 @@ run_once() {
 readonly MAX_HOURS=8760        # one year
 readonly MAX_SECONDS=31536000  # one year
 readonly HEALTHCHECK_RUNTIME_RESERVE_SECONDS=300
-readonly MAX_HEALTH_SECONDS=$((MAX_SECONDS + 600))
 
 require_at_most() {
     local name="$1" value="$2" max="$3"
@@ -156,34 +158,21 @@ max_jitter_for_interval() {
 }
 
 healthcheck_max_age_for_schedule() {
-    local interval_s="$1" max_jitter="$2" minimum max_age
-    minimum=$((interval_s + max_jitter + HEALTHCHECK_RUNTIME_RESERVE_SECONDS))
-    if [ "${minimum}" -lt 900 ]; then
-        minimum=900
-    fi
-    max_age="${HEALTHCHECK_MAX_AGE_SECONDS:-${minimum}}"
-    if [ -n "${HEALTHCHECK_MAX_AGE_SECONDS:-}" ]; then
-        case "${max_age}" in
-            ''|*[!0-9]*)
-                log ERROR entrypoint "HEALTHCHECK_MAX_AGE_SECONDS must be a positive integer."
-                exit 1
-                ;;
-        esac
-        require_at_most "HEALTHCHECK_MAX_AGE_SECONDS" "${max_age}" "${MAX_HEALTH_SECONDS}"
-        max_age="${max_age#"${max_age%%[!0]*}"}"
-        [ -n "${max_age}" ] || max_age=0
-        if [ "${max_age}" -le 0 ]; then
-            log ERROR entrypoint "HEALTHCHECK_MAX_AGE_SECONDS must be greater than 0."
-            exit 1
-        fi
-        if [ "${max_age}" -lt "${minimum}" ]; then
-            log ERROR entrypoint "HEALTHCHECK_MAX_AGE_SECONDS must be at least ${minimum}s for this schedule."
-            exit 1
-        fi
+    local interval_s="$1" max_jitter="$2" max_age
+    max_age=$((interval_s + max_jitter + HEALTHCHECK_RUNTIME_RESERVE_SECONDS))
+    if [ "${max_age}" -lt 900 ]; then
+        max_age=900
     fi
     printf '%s\n' "${max_age}"
 }
-
+# The health limit is derived from the schedule; settings files written for older
+# releases may still carry the override, so name it once instead of ignoring it silently.
+if [ -n "${HEALTHCHECK_MAX_AGE_SECONDS:-}" ]; then
+    log WARNING entrypoint "HEALTHCHECK_MAX_AGE_SECONDS is no longer supported and is ignored; remove it from your settings"
+fi
+# Removed or deprecated settings are named once here; main.py stays quiet because of the marker.
+python -m app.settings_compat || true
+export SETTINGS_CHECKED=1
 if [ "${RUN_ONCE:-false}" = "true" ]; then
     run_once "$@"
     exit $?
@@ -203,26 +192,6 @@ max_jitter="$(max_jitter_for_interval "${interval_s}")"
 healthcheck_max_age="$(healthcheck_max_age_for_schedule "${interval_s}" "${max_jitter}")"
 printf '%s\n' "${healthcheck_max_age}" > "${HEALTH_LIMITS_FILE}.tmp"
 mv -f "${HEALTH_LIMITS_FILE}.tmp" "${HEALTH_LIMITS_FILE}"
-# Events older than the gap between two runs are lost unless EVENTS_SINCE covers
-# interval + jitter. Warn only; app/config.py rejects an invalid format.
-# Same reading as app/config.py _env_bool: surrounding blanks and case are ignored.
-events_enabled="${EVENTS_ENABLED:-false}"
-events_enabled="${events_enabled#"${events_enabled%%[![:space:]]*}"}"
-events_enabled="${events_enabled%"${events_enabled##*[![:space:]]}"}"
-if [ "${events_enabled,,}" = "true" ] && [[ "${EVENTS_SINCE:-30m}" =~ ^([0-9]+)([smhd])$ ]]; then
-    case "${BASH_REMATCH[2]}" in
-        s) events_unit=1 ;;
-        m) events_unit=60 ;;
-        h) events_unit=3600 ;;
-        *) events_unit=86400 ;;
-    esac
-    # Bounded digits keep the multiplication inside 64-bit arithmetic.
-    events_n="${BASH_REMATCH[1]}"
-    if [ "${#events_n}" -le 9 ] && [ $(( 10#${events_n} * events_unit )) -lt $(( interval_s + max_jitter )) ]; then
-        log WARNING entrypoint "EVENTS_SINCE=${EVENTS_SINCE:-30m} is shorter than the run interval plus jitter ($(( interval_s + max_jitter ))s); events may fall between two runs"
-    fi
-fi
-
 # One-time start offset so hosts started together do not fire together; runs
 # then follow a fixed grid (base + k * interval), so run time does not drift it.
 start_offset=$(( RANDOM % (max_jitter + 1) ))

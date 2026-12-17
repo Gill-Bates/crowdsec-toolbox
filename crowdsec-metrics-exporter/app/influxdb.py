@@ -9,13 +9,19 @@ InfluxDB integration: line protocol formatting and writes to InfluxDB 2.x.
 """
 
 import math
-import re
-import ssl
 from datetime import UTC, datetime
 
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.ssl_ import create_urllib3_context
+from gillbates_influxdb_client import (
+    NO_RETRY,
+    InfluxDBClient,
+    InfluxDBConfig,
+    InfluxDBError,
+    InfluxDBUnavailableError,
+    escape_measurement,
+    escape_string_field,
+    escape_tag,
+    hardened_tls_context,
+)
 
 from .config import (
     INFLUXDB_BUCKET,
@@ -26,65 +32,37 @@ from .config import (
     INFLUXDB_URL,
     INFLUXDB_USE_HTTPS,
     INFLUXDB_VALIDATE_CERTIFICATE,
-    REQUEST_TIMEOUT,
+    RUN_INTERVAL_SECONDS,
 )
+from .derived import write_timeout_seconds
 from .logger import print_error, print_info, print_success, print_warning
 
-
-class TLS12Adapter(HTTPAdapter):
-    """HTTPAdapter that enforces TLS 1.2+ with the configured cipher list."""
-
-    def init_poolmanager(self, *args, **kwargs):
-        """Initialize the pool manager with a hardened TLS context."""
-        context = create_urllib3_context(
-            ssl_minimum_version=ssl.TLSVersion.TLSv1_2,
-            ssl_maximum_version=ssl.TLSVersion.TLSv1_3,
-            ciphers=INFLUXDB_CIPHERS,
-        )
-        kwargs["ssl_context"] = context
-        return super().init_poolmanager(*args, **kwargs)
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
 
 
-def create_secure_session() -> requests.Session:
-    """Create a requests session whose http and https adapters enforce TLS 1.2+."""
-    session = requests.Session()
+def parse_timestamp_ns(*candidates: object) -> int | None:
+    """Return the first parseable ISO-8601 candidate as UTC nanoseconds, or None.
 
-    adapter = TLS12Adapter()
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
-
-    return session
-
-
-# Line breaks and other C0 controls (tab excepted) cannot be represented in a
-# tag value, and InfluxDB rejects "\n" in field values too: one such value
-# would split a line and invalidate the whole batch.
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
-
-
-def _strip_control_chars(value: str) -> str:
-    """Replace line breaks and other control characters with a single space each."""
-    return _CONTROL_CHARS.sub(" ", value)
-
-
-def escape_influxdb_value(value: str) -> str:
-    """Escape comma, equals sign and space for tag values and measurements.
-
-    Control characters are replaced by a space first (deterministic, so dedup keys stay stable).
+    Naive values count as UTC. The current time is never substituted: it could not
+    deduplicate against earlier runs.
     """
-    if not value:
-        return ""
-    value_str = _strip_control_chars(str(value))
-    return value_str.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
-
-
-def escape_influxdb_string_field(value: str) -> str:
-    """Return value as a quoted line-protocol string field, escaping backslash and quote."""
-    if not value:
-        return '""'
-    # Backslashes first: escaping quotes first would double the escape character.
-    value_str = _strip_control_chars(str(value)).replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{value_str}"'
+    for candidate in candidates:
+        value = str(candidate or "").strip()
+        if not value:
+            continue
+        try:
+            parsed = datetime.fromisoformat(value)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            # Float rounding is kept: stored points carry these values, a changed one would not dedup.
+            nanoseconds = int(parsed.timestamp() * 1e9)
+        except ValueError, OverflowError:
+            continue
+        # Years outside roughly 1678-2262 do not fit the signed 64-bit nanosecond range.
+        if _INT64_MIN <= nanoseconds <= _INT64_MAX:
+            return nanoseconds
+    return None
 
 
 def _coordinate(value: object, limit: float) -> float | None:
@@ -97,7 +75,7 @@ def _coordinate(value: object, limit: float) -> float | None:
         return None
     try:
         number = float(value)
-    except TypeError, ValueError:
+    except TypeError, ValueError, OverflowError:
         return None
     return number if math.isfinite(number) and abs(number) <= limit else None
 
@@ -115,40 +93,38 @@ def format_influxdb_line_protocol(alert: dict, hostname: str, *, host: str | Non
         hostname: Used as the measurement name
         host: Optional source host tag, used to separate QuestDB instances
     """
-    measurement = escape_influxdb_value(hostname)
-
-    tags = {
-        "ip_address": escape_influxdb_value(alert.get("ip_address", "")),
-        "as_name": escape_influxdb_value(alert.get("as_name", "")) or "unknown",
-        "as_number": escape_influxdb_value(str(alert.get("as_number") or 0)),
-        "country": escape_influxdb_value(alert.get("country", "")),
-        "scenario": escape_influxdb_value(alert.get("scenario", "")),
-    }
-    if host:
-        tags["host"] = escape_influxdb_value(host)
-
-    events_count = alert.get("events_count", 0)
-    fields = {
-        # A non-integer would make the whole batch invalid; omit the field instead.
-        "events_count": events_count if isinstance(events_count, int) and not isinstance(events_count, bool) else None,
-        "latitude": _coordinate(alert.get("latitude"), 90.0),
-        "longitude": _coordinate(alert.get("longitude"), 180.0),
-        "message": escape_influxdb_string_field(alert.get("message", "")),
-        "abuse_email": escape_influxdb_string_field(alert.get("abuse_email", "")),
-        "alert_id": int(alert.get("alert_id", 0)),
-    }
-
-    # Convert timestamp to nanoseconds. `start_at` can be `None` (key present,
-    # value null) rather than missing, so `.get(..., "")` does not cover it;
-    # coerce defensively before parsing.
     try:
-        timestamp_str = str(alert.get("start_at") or "").replace("Z", "+00:00")
-        parsed = datetime.fromisoformat(timestamp_str)
-        if parsed.tzinfo is None:
-            # Naive values are UTC, like in events.py; local time would skew the dedup key.
-            parsed = parsed.replace(tzinfo=UTC)
-        timestamp = int(parsed.timestamp() * 1e9)
-    except ValueError, OverflowError:
+        measurement = escape_measurement(hostname or "")
+
+        tags = {
+            "ip_address": escape_tag(alert.get("ip_address") or ""),
+            "as_name": escape_tag(alert.get("as_name") or "") or "unknown",
+            "as_number": escape_tag(str(alert.get("as_number") or 0)),
+            "country": escape_tag(alert.get("country") or ""),
+            "scenario": escape_tag(alert.get("scenario") or ""),
+        }
+        if host:
+            tags["host"] = escape_tag(host)
+
+        events_count = alert.get("events_count", 0)
+        fields = {
+            # A non-integer would make the whole batch invalid; omit the field instead.
+            "events_count": events_count
+            if isinstance(events_count, int) and not isinstance(events_count, bool)
+            else None,
+            "latitude": _coordinate(alert.get("latitude"), 90.0),
+            "longitude": _coordinate(alert.get("longitude"), 180.0),
+            "message": escape_string_field(alert.get("message") or ""),
+            "abuse_email": escape_string_field(alert.get("abuse_email") or ""),
+            "alert_id": int(alert.get("alert_id", 0)),
+        }
+
+    except ValueError as e:
+        # A backslash before a separator cannot be stored; sending it would invalidate the batch.
+        print_warning(f"Skipping alert {alert.get('alert_id')!r}: {e}")
+        return None
+    timestamp = parse_timestamp_ns(alert.get("start_at"))
+    if timestamp is None:
         print_warning(f"Skipping alert {alert.get('alert_id')!r}: no parseable start_at")
         return None
 
@@ -162,59 +138,55 @@ def format_influxdb_line_protocol(alert: dict, hostname: str, *, host: str | Non
     return f"{prefix} {fields_str} {timestamp}"
 
 
+def _build_config(payload_bytes: int = 0) -> InfluxDBConfig:
+    """Build the client settings; HTTPS uses the hardened TLS context (TLS 1.2-1.3, configured ciphers)."""
+    context = (
+        hardened_tls_context(ciphers=INFLUXDB_CIPHERS, verify=INFLUXDB_VALIDATE_CERTIFICATE)
+        if INFLUXDB_USE_HTTPS
+        else None
+    )
+    return InfluxDBConfig(
+        host=INFLUXDB_URL,
+        port=INFLUXDB_PORT,
+        https=INFLUXDB_USE_HTTPS,
+        token=INFLUXDB_TOKEN,
+        organization=INFLUXDB_ORGANIZATION,
+        bucket=INFLUXDB_BUCKET,
+        ssl_context=context,
+        timeout=write_timeout_seconds(payload_bytes, RUN_INTERVAL_SECONDS),
+        # Deliberate: plain HTTP or an unverified certificate only warns (main.warn_insecure_transport).
+        allow_insecure=True,
+    )
+
+
 def send_to_influxdb(line_protocol_data: str) -> bool:
     """Send line protocol data to the InfluxDB 2.x write API (hardened TLS over HTTPS).
 
-    Returns True on HTTP 204, False on any failure.
+    Every line carries its timestamp, so a repeated write is idempotent. A single attempt per
+    batch (no retries): the next scheduled run resends everything.
+    Returns True when the server confirmed every batch with HTTP 204, False on any failure.
     """
     protocol = "https" if INFLUXDB_USE_HTTPS else "http"
     url = f"{protocol}://{INFLUXDB_URL}:{INFLUXDB_PORT}/api/v2/write"
-
-    headers = {
-        "Authorization": f"Token {INFLUXDB_TOKEN}",
-        "Content-Type": "text/plain; charset=utf-8",
-    }
-
-    params = {
-        "org": INFLUXDB_ORGANIZATION,
-        "bucket": INFLUXDB_BUCKET,
-        "precision": "ns",
-    }
-
-    session = None
     try:
-        if INFLUXDB_USE_HTTPS:
-            print_info(f"Writing data to InfluxDB at {url} with hardened TLS")
-            session = create_secure_session()
+        config = _build_config(len(line_protocol_data.encode()))
+        print_info(f"Writing data to InfluxDB at {url}" + (" with hardened TLS" if INFLUXDB_USE_HTTPS else ""))
+        with InfluxDBClient(config, retry=NO_RETRY) as client:
+            client.write(line_protocol_data)
+        print_success("Wrote data to InfluxDB")
+        return True
+    except InfluxDBUnavailableError as e:
+        if e.status_code is not None:
+            print_error(f"InfluxDB API error: {e.status_code} - {e.body[:300]}")
+        elif e.caused_by_tls:
+            print_error(f"SSL/TLS error: {e}")
         else:
-            print_info(f"Writing data to InfluxDB at {url}")
-            session = requests.Session()
-
-        response = session.post(
-            url,
-            headers=headers,
-            params=params,
-            data=line_protocol_data,
-            verify=INFLUXDB_VALIDATE_CERTIFICATE,
-            timeout=REQUEST_TIMEOUT,
-        )
-
-        if response.status_code == 204:
-            print_success("Wrote data to InfluxDB")
-            return True
-        print_error(f"InfluxDB API error: {response.status_code} - {response.text[:300]}")
-        return False
-
-    except ssl.SSLError as e:
-        print_error(f"SSL/TLS error: {e}")
-        return False
-    except requests.exceptions.RequestException as e:
-        print_error(f"Connection error to InfluxDB: {e}")
-        return False
+            print_error(f"Connection error to InfluxDB: {e}")
+    except InfluxDBError as e:
+        print_error(f"InfluxDB API error: {e.status_code} - {e.body[:300]}")
+    except ValueError as e:
+        print_error(f"Invalid InfluxDB write configuration: {e}")
     except Exception as e:
         # Last resort: an unexpected error fails the write instead of crashing the run.
         print_error(f"Unexpected error sending to InfluxDB: {e}")
-        return False
-    finally:
-        if session is not None:
-            session.close()
+    return False

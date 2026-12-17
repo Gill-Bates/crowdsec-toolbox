@@ -101,7 +101,7 @@ non-country codes `AP` and `ZZ` display as 🌐.
 
 Rendering requires an emoji-capable browser or system font. The SQL converts
 letters to regional indicators using QuestDB's UTF-16 `substring` offsets (two
-code units per indicator). Both tools require QuestDB 10.x. Panel queries apply the
+code units per indicator). Both tools require QuestDB 10 or newer. Panel queries apply the
 conversion *after* aggregation so counts and limits stay correct.
 
 The selector separates display text from filter values using the

@@ -570,7 +570,12 @@ def spool_metric_points(lines: list[str]) -> bool:
 
 
 def load_metric_points(limit: int) -> list[tuple[int, str]]:
-    """Return up to *limit* spooled points as (id, line), oldest first."""
+    """Return up to *limit* spooled points as (id, line), oldest first.
+
+    Raises:
+        sqlite3.Error: The outbox could not be read. An unreadable spool must
+            not look like an empty one to the delivery path.
+    """
     if limit <= 0:
         return []
     try:
@@ -582,7 +587,7 @@ def load_metric_points(limit: int) -> list[tuple[int, str]]:
             return [(row[0], row[1]) for row in rows]
     except sqlite3.Error as e:
         print_database_error(0, f"Failed to read the metrics outbox: {e}")
-        return []
+        raise
 
 
 def delete_metric_points(ids: list[int]) -> int:
@@ -613,7 +618,17 @@ def count_metric_points() -> int:
             return conn.execute("SELECT COUNT(*) FROM metrics_outbox").fetchone()[0]
     except sqlite3.Error as e:
         print_database_error(0, f"Failed to count the metrics outbox: {e}")
-        return 0
+        raise
+
+
+def average_metric_point_bytes() -> int | None:
+    """Return the mean size of a spooled point in bytes, or None when the outbox is empty or unreadable."""
+    try:
+        with db_read() as conn:
+            average = conn.execute("SELECT AVG(LENGTH(CAST(line AS BLOB))) FROM metrics_outbox").fetchone()[0]
+    except sqlite3.Error:
+        return None
+    return int(average) if average else None
 
 
 def prune_metric_outbox(max_rows: int, max_age_days: int) -> int:

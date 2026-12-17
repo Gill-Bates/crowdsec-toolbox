@@ -18,12 +18,18 @@ Both backends receive the same InfluxDB Line Protocol payload over HTTP(S).
 QuestDB accepts it on its own `/write` ILP endpoint and auto-creates the target
 table and columns on first write.
 
-!!! note "Two HTTP clients, on purpose"
-    In the exporter, `app/influxdb.py` uses `requests` with a hardened
-    `TLS12Adapter` built on a `urllib3` SSL context, while `app/questdb.py` uses
-    `httpx`. QuestDB's endpoint has no equivalent cipher or TLS-version
-    requirement, and the adapter is `requests`-specific. Do not unify them —
-    that would drop the InfluxDB TLS hardening.
+!!! note "One HTTP client, two backends"
+    The exporter's HTTP traffic runs through the shared `gillbates-*` client packages. The InfluxDB write goes through the
+    shared `gillbates-influxdb-client` package with a hardened TLS context
+    (TLS 1.2 to 1.3 and the configured cipher list); the QuestDB write goes
+    through `gillbates-questdb-client` without that hardening, since QuestDB's
+    endpoint has no equivalent cipher or TLS-version requirement. The InfluxDB
+    write makes one attempt per batch, sends at most 5000 lines per request and
+    counts only HTTP 204 as stored; any other answer fails the run. An alert or
+    event whose tag value has a backslash before a separator or at its end
+    cannot be stored in line protocol; it is skipped with a warning and the run
+    exits 1. The abuse reporter instead replaces such a backslash in a tag value
+    or measurement name with `/`, so the point is kept.
 
 ## Point schema
 
@@ -69,21 +75,22 @@ row.
 
 ### QuestDB
 
-**Only QuestDB 10.x is supported.** There is no compatibility path for 9.x or
+**QuestDB 10 or newer is required.** There is no compatibility path for 9.x or
 older releases and no migration: data an older server stored is out of scope,
 and a server upgrade is the operator's task. With `METRICS_BACKEND=questdb`,
 both tools read `SELECT build()` over `/exec` before any DDL or write and
-accept only a `10.x` major version. A different major version, an
-unreachable server or an answer that does not contain a version stops the run
-with exit code `1` and writes nothing:
+accept a major version of 10 or higher. An older version stops the run with
+exit code `1` and writes nothing; an unreachable server or an answer that does
+not contain a version does the same, with a different reason in the same line
+(see [Troubleshooting](../troubleshooting.md)):
 
 ```text
-2026-11-19 12:24:36 UTC | ERROR    | crowdsec_metrics | Unsupported QuestDB version at http://localhost:9000: found 9.3.4, required 10.x; nothing was written
+2026-11-19 12:24:36 UTC | ERROR    | crowdsec_metrics | QuestDB version check failed at http://localhost:9000: QuestDB 9.3.4 is not supported; version 10 or newer is required (nothing was written)
 ```
 
 The reporter performs the same check before any mail is sent, in `METRICS_ONLY`
 snapshots and before every outbox flush. Its SQLite outbox is never discarded
-for this reason: the points stay until the server is a 10.x release. The check
+for this reason: the points stay until the server is QuestDB 10 or newer. The check
 does not apply to `influxdb2` or `none`. In the container loop the next run
 repeats the check, so upgrading the server is enough to recover.
 
@@ -96,7 +103,7 @@ KEYS(...)` with only the key columns (ILP adds the others),
 table with dedup on and exactly the expected key set in UPSERT mode. If that
 cannot be verified, for example because another tool owns the table with other
 keys, nothing is written and the run exits `1`. Transport errors, 5xx and 429 are
-retried a few times with backoff; a 4xx is final.
+retried a few times with backoff; any other 4xx is final.
 
 The abuse reporter applies the same gate to its table, once per process before
 the first write; the `METRICS_ONLY` snapshot loop passes it as well. If it fails,
@@ -265,7 +272,7 @@ after an interrupt.
 
 | Tool | A failed write means |
 |---|---|
-| Abuse reporter | Backend unreachable: points stay in the SQLite outbox and are re-sent on the next run; the run still exits `0`. QuestDB dedup not verifiable or QuestDB not 10.x: nothing is written, the outbox is kept, the run exits `1`. |
+| Abuse reporter | Backend unreachable: points stay in the SQLite outbox and are re-sent on the next run; the run still exits `0`. QuestDB dedup not verifiable or QuestDB older than 10: nothing is written, the outbox is kept, the run exits `1`. |
 | Metrics exporter | Run exits `1`. The next run re-sends the same data. |
 
 ## Durability: the outbox
@@ -285,15 +292,24 @@ end (this run's points, oldest first, in one batch).
     row. There is no need to determine *which* point of a failed batch was
     rejected — the spool is simply replayed in full.
 
-`METRICS_WRITE_RETRIES` adds retries within a run for transport-level failures (a
-resolver hiccup, a reset connection), so a blip never reaches the spool. An HTTP
-status is never retried: a 4xx means the payload or credentials are wrong, and
-repeating it cannot help.
+The abuse reporter retries a write within a run, so a blip never reaches the spool:
+transport-level failures (a resolver hiccup, a reset connection) and HTTP 429 and 5xx
+are repeated, honouring a `Retry-After` header. The InfluxDB write also retries 408
+and 425, with exponential backoff and jitter; the QuestDB write uses a fixed backoff
+(0.5, 1 and 2 seconds). Any other 4xx is final: the payload or credentials are wrong,
+and repeating it cannot help.
+
+The exporter retries its QuestDB write the same way and leaves a batch that still
+fails for the next run. Its InfluxDB write makes a single attempt per batch.
 
 ### Bounds
 
 A prolonged outage must not grow the database without limit, so the spool is
-bounded by `METRICS_OUTBOX_MAX_ROWS` and `METRICS_OUTBOX_MAX_AGE_DAYS`. Oldest
+bounded by age and by rows. Both bounds are derived, not configured. The age is
+30 days, shortened to the QuestDB retention (`QUESTDB_TTL`) when that is shorter,
+because older points would expire on arrival. The row bound is 2% of the free
+space of the data volume (at most 128 MiB) divided by the measured size of a
+spooled point, between 10 000 and 500 000 rows. Oldest
 points are dropped first — they are the least useful, and discarding them is
 exactly the outcome that existed before the outbox.
 
@@ -303,14 +319,13 @@ exactly the outcome that existed before the outbox.
     exits `1`, because the next prune starts discarding points for real. This
     also applies when the run has nothing to send. If both the spool and the
     backend write fail, points are lost and the run exits `1`. The same holds
-    when the bounds drop points the backend never acknowledged (also with
-    `METRICS_OUTBOX_MAX_ROWS=0` plus an age limit): that run exits `1` and
-    logs the number of dropped points. The remaining points are still sent.
+    when the bounds drop points the backend never acknowledged: that run exits
+    `1` and logs the number of dropped points. The remaining points are still sent.
 
 ### The snapshot loop is not spooled
 
 `METRICS_ONLY` snapshots are deliberately excluded. They run every
-`METRICS_INTERVAL` seconds and write one point per active decision, so spooling
+60 seconds and write one point per active decision, so spooling
 them during an outage would dominate the database — and the next snapshot
 supersedes them anyway. They still pass the QuestDB dedup gate before writing.
 A failed snapshot, including a failed gate or TTL, exits `1`, which the
@@ -328,7 +343,8 @@ The variables are identical for both tools (`QUESTDB_DOWNSAMPLING` is described 
 
 | Variable | Applies to |
 |---|---|
-| `METRICS_BACKEND`, `REQUEST_TIMEOUT` | both backends |
+| `METRICS_BACKEND` | both backends |
+| `REQUEST_TIMEOUT` | exporter only, both backends |
 | `INFLUXDB_URL`, `INFLUXDB_PORT`, `INFLUXDB_USE_HTTPS`, `INFLUXDB_VALIDATE_CERTIFICATE`, `INFLUXDB_ORGANIZATION`, `INFLUXDB_BUCKET`, `INFLUXDB_TOKEN` | `influxdb2` |
 | `QUESTDB_URL`, `QUESTDB_PORT`, `QUESTDB_USE_HTTPS`, `QUESTDB_VALIDATE_CERTIFICATE`, `QUESTDB_TABLE`, `QUESTDB_TTL`, `QUESTDB_DOWNSAMPLING`, `QUESTDB_TOKEN`, `QUESTDB_USERNAME`, `QUESTDB_PASSWORD` | `questdb` |
 

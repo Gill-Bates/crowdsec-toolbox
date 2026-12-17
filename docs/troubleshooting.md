@@ -17,8 +17,7 @@ variables directly.
 
 ### "RUN_INTERVAL must be a positive integer"
 
-The entrypoint validates `RUN_INTERVAL`, `RUN_EVERY_HOUR`,
-`METRICS_INTERVAL` and `API_HEARTBEAT_INTERVAL` as integers before any arithmetic
+The entrypoint validates `RUN_INTERVAL` and `RUN_EVERY_HOUR` as integers before any arithmetic
 and exits non-zero on bad input. Check for a stray unit suffix — `6h` is not
 valid, `6` is. Values above the documented maximum (8760 hours, 31536000 seconds)
 are rejected with `must be at most N`.
@@ -59,7 +58,7 @@ and exit code 1. Fix it with `chown -R 10001:10001 <data dir>` on the host.
 The abuse reporter treats the LAPI heartbeat loop and, with a metrics backend, the
 `metrics` loop as required. When one of these processes dies (for example killed
 by the OOM killer), the entrypoint stops all jobs and exits `1`, and
-`restart: unless-stopped` starts the container again. Check the host for memory
+`restart: always` starts the container again. Check the host for memory
 pressure or a manual `kill`. An unreachable LAPI, SMTP server or metrics backend
 does not cause this; it only logs a warning or turns the container `unhealthy`.
 
@@ -104,8 +103,7 @@ embedded resolver `127.0.0.11`. There is no environment variable to point at a
 different resolver and no public fallback. If the embedded resolver cannot reach
 the Abusix zone, fix the container's DNS configuration at the Docker level.
 
-Timeouts are `ABUSIX_TIMEOUT` (per query, default `3`) and
-`ABUSIX_DNS_LIFETIME` (total, default `5`).
+Timeouts are built in: 3 seconds per query and 5 seconds per lookup in total.
 
 !!! note "A failed lookup does not fail the run"
     Per-report DNS failures still exit `0`. Check the logs or the metrics backend
@@ -121,7 +119,7 @@ Work through these in order:
    container's metrics loop sets it.
 2. The ban may already have been reported. The `(AlertId, IPAddress)` pair is
    reported at most once — see [Delivery Guarantees](abuse-reporter/delivery.md).
-3. The source ASN may be in `WHITELISTED_ASN`.
+3. The source ASN may be in `WHITELISTED_ASN`, the source IP inside `WHITELISTED_NETWORKS`, or the ASN may be the host's own one added by `AUTOWHITELIST`.
 4. The contact lookup may have failed for that IP.
 
 ### Reports stuck in `pending`, then `unknown_send_state`
@@ -144,8 +142,7 @@ the next run.
 
 ### SMTP authentication fails
 
-Authentication requires TLS. Set both `SMTP_USERNAME` and `SMTP_PASSWORD`, and
-leave `SMTP_USE_TLS=true`.
+TLS (STARTTLS) is always used. Set both `SMTP_USERNAME` and `SMTP_PASSWORD`.
 
 ### Mails arrive from the wrong identity
 
@@ -177,7 +174,7 @@ the abuse-report upsert keys; see
 the outbox. A `QuestDB TTL ... could not be applied` means the points were
 delivered and are not resent.
 
-Otherwise the spool has reached 90% of `METRICS_OUTBOX_MAX_ROWS`, so the next prune would
+Otherwise the spool has reached 90% of its row bound, so the next prune would
 start discarding points. Fix the backend connectivity; the spool drains by itself
 once the backend answers. Raising the bound only buys time.
 
@@ -198,16 +195,28 @@ fails the write and the run exits `1`.
 ### Unsupported QuestDB version
 
 ```text
-2026-11-19 12:24:36 UTC | ERROR    | crowdsec_metrics | Unsupported QuestDB version at http://localhost:9000: found 9.3.4, required 10.x; nothing was written
+2026-11-19 12:24:36 UTC | ERROR    | crowdsec_metrics | QuestDB version check failed at http://localhost:9000: QuestDB 9.3.4 is not supported; version 10 or newer is required (nothing was written)
 ```
 
-Both tools support **QuestDB 10.x only** and check the server with
+Both tools require **QuestDB 10 or newer** and check the server with
 `SELECT build()` before the first DDL or write. The run exits `1` and nothing is
-written, also when the version cannot be read (server unreachable, error
-response, unexpected answer; `found unknown`). Upgrade the server to 10.x; the
-next run passes. The reporter keeps every point in its SQLite outbox meanwhile.
+written. Upgrade the server to 10 or newer; the next run passes. The reporter keeps every point in its SQLite outbox meanwhile.
 Nothing is migrated: data stored by an older server stays with that server. The
 check is skipped for `METRICS_BACKEND=influxdb2` and `none`.
+
+### QuestDB version could not be determined
+
+```text
+2026-11-20 17:45:00 UTC | ERROR    | crowdsec_metrics | QuestDB version check failed at http://metrics.example.com:443: Unable to read the QuestDB version from build(): list index out of range (nothing was written)
+```
+
+The server did not answer `SELECT build()` with a usable version: it is
+unreachable, rejected the credentials (HTTP 401/403), answered with an error or
+is not a QuestDB `/exec` endpoint. This is a connection problem, not a version
+problem. A WARNING `QuestDB version not readable: …` just before names the
+cause. A common one is `QUESTDB_USE_HTTPS=false` against a TLS port such as
+443; set it to `true`. Nothing is written and the run exits `1` as for an
+unsupported version.
 
 ### QuestDB startup abort
 
@@ -225,7 +234,7 @@ of each table and write nothing when they cannot (`QuestDB dedup ... could not b
 enabling it does not remove them. The exporter logs a warning when it enables
 dedup on an existing table. See the
 [cleanup runbook](reference/metrics-backends.md#removing-duplicates-stored-before-dedup-was-enabled).
-Requirement: a WAL table on QuestDB 10.x. Data stored by an older server is not migrated.
+Requirement: a WAL table on QuestDB 10 or newer. Data stored by an older server is not migrated.
 
 ### Two alerts collapsed into one row
 

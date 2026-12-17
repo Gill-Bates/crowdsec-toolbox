@@ -5,10 +5,13 @@
 # tools into ONE Docker Hub repository (giiibates/crowdsec-toolbox), so the tool
 # name has to live in the image tag:
 #
-#     crowdsec-toolbox:abuse-reporter-1.0.2    pinned
+#     crowdsec-toolbox:abuse-reporter-1.0.2    version, replaced when the tag is rebuilt
 #     crowdsec-toolbox:abuse-reporter-latest   moving
-#     crowdsec-toolbox:metrics-exporter-1.0.2  pinned
+#     crowdsec-toolbox:metrics-exporter-1.0.2  version, replaced when the tag is rebuilt
 #     crowdsec-toolbox:metrics-exporter-latest moving
+#
+# Docker Hub keeps only the newest release: once both `-latest` tags were verified,
+# older version tags go, and objects a re-pointed tag left untagged are pruned.
 #
 # A bare `latest` is deliberately never published: it could only mean one of
 # the two tools, and silently picking one would ship the wrong image to anyone
@@ -22,7 +25,8 @@
 #
 # ci.yml gates main; this workflow gates tags, and a tag can be pushed from any
 # commit. The meta job therefore re-establishes what a tag alone cannot prove, and the
-# gate job runs ci.yml on the tagged commit before any image is built.
+# gate job runs ci.yml on the tagged commit in parallel to the build; nothing is
+# published unless both succeeded.
 #
 
 name: Release
@@ -35,7 +39,7 @@ on:
   workflow_dispatch:
 
 # Never cancel a release in flight: a half-pushed manifest is worse than a slow
-# one, and Docker Hub tag moves are not reversible.
+# one, and Docker Hub tag moves and deletions are not reversible.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -46,13 +50,12 @@ permissions:
 jobs:
   meta:
     name: Validate release metadata
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
     outputs:
       version: ${{ steps.meta.outputs.version }}
       build_date: ${{ steps.meta.outputs.build_date }}
-      is_newest: ${{ steps.newest.outputs.is_newest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -128,30 +131,63 @@ jobs:
             echo "build_date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           } >> "$GITHUB_OUTPUT"
 
-      # A release must not travel backwards. Re-running an older tag passes
-      # every check above, because that commit really does declare that version.
-      # It would then move the `-latest` tags onto the older image. Both are
-      # irreversible on Docker Hub, so the already-published tags decide.
-      - name: Determine whether this is the newest release
-        id: newest
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: python3 .github/scripts/release_tags.py newest
-
-  # The same gate as a pull request, run on the tagged commit: no image is built from
-  # code that failed lint, tests or the manifest invariants.
+  # The same gate as a pull request, run on the tagged commit in parallel to the build:
+  # create-manifest needs it, so code that failed lint, tests or the manifest invariants
+  # never reaches a public tag.
   gate:
     name: CI gate
     needs: meta
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
+    secrets:
+      RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+
+  # Records every digest the tags reach before anything is pushed, so prune-replaced can
+  # later delete exactly what this run replaced. A failed snapshot only disables pruning.
+  registry-snapshot:
+    name: Snapshot registry state
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout job helper
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      # Before the banner: the helper scripts need the requires-python interpreter.
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - name: Agent banner and job temp directory
+        run: python3 .github/scripts/ci_job_setup.py
+
+      - name: Record reachable digests
+        continue-on-error: true
+        env:
+          IMAGE_NAME: ${{ format('{0}/crowdsec-toolbox', secrets.DOCKERHUB_USERNAME) }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          SNAPSHOT_FILE: ${{ runner.temp }}/registry-before.json
+        run: python3 .github/scripts/prune_replaced.py snapshot "$SNAPSHOT_FILE"
+
+      - name: Upload registry snapshot
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: registry-before
+          path: ${{ runner.temp }}/registry-before.json
+          retention-days: 1
+          if-no-files-found: ignore
 
   build:
     name: Build ${{ matrix.tool }} (${{ matrix.arch }})
-    needs: [meta, gate]
+    needs: [meta, registry-snapshot]
+    # Starts after the snapshot, so prune-replaced knows what existed before this push.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     environment: release
@@ -177,10 +213,10 @@ jobs:
           - arm64
         include:
           - arch: amd64
-            runner: ubuntu-24.04
+            runner: ubuntu-latest
             platform: linux/amd64
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
             platform: linux/arm64
     steps:
       - name: Checkout repository
@@ -204,6 +240,11 @@ jobs:
           TOOL: ${{ matrix.tool }}
         run: echo "name=crowdsec-${TOOL}" >> "$GITHUB_OUTPUT"
 
+      - name: Require the private-repository token
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: ': "${RELEASE_TOKEN:?Missing RELEASE_TOKEN secret}"'
+
       # Build context is the repository root: each Dockerfile bind-mounts its own
       # tool's pyproject.toml and COPYs repo-relative paths, and the neighbouring
       # Dockerfile.dockerignore allowlist keeps everything else out.
@@ -218,6 +259,9 @@ jobs:
           push: false
           provenance: false
           tags: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          # BuildKit secret for the private python-libraries install; not an ARG or ENV.
+          secrets: |
+            python_libraries_token=${{ secrets.RELEASE_TOKEN }}
           build-args: |
             APP_VERSION=${{ needs.meta.outputs.version }}
             GIT_SHA=${{ github.sha }}
@@ -238,8 +282,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$TOOL" in
-            abuse-reporter)   imports="httpx, dns.resolver, geoip2.database" ;;
-            metrics-exporter) imports="httpx, requests, urllib3" ;;
+            abuse-reporter)   imports="httpx2, dns.resolver, geoip2.database, gillbates_crowdsec_lapi_client, gillbates_geoip, gillbates_public_ip" ;;
+            metrics-exporter) imports="gillbates_crowdsec_lapi_client, gillbates_influxdb_client" ;;
             *) echo "ERROR: no smoke-test imports defined for $TOOL"; exit 1 ;;
           esac
           docker run --rm --entrypoint python "$IMAGE" -c "import ${imports}; print('imports ok')"
@@ -248,12 +292,21 @@ jobs:
           echo "Reported version:"
           docker run --rm --entrypoint printenv "$IMAGE" APP_VERSION GIT_SHA
 
-      # Report-only on purpose. Most findings in these images come from the
-      # python:3.14-slim base and are not actionable at release time; failing here
-      # would block a release for something the next base image rebuild fixes.
-      # The counts land in the release notes instead. The docs pipeline scans
-      # differently - there it does block, because those dependencies are pinned
-      # by this repository.
+      # The checker is piped in, so the image needs no copy of it. A package that is not
+      # compiled and stripped fails here before the Trivy scan and the push.
+      - name: Verify private packages ship compiled code only
+        env:
+          IMAGE: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+        run: |
+          set -euo pipefail
+          docker run --rm -i --entrypoint python "$IMAGE" \
+            - --require-stripped tree /usr/local/lib/python3.14/site-packages \
+            < .github/scripts/check_private_packages.py
+
+      # Blocking, like the docs scan: a vulnerable image must not reach Docker Hub.
+      # Only findings with an available fix count (ignore-unfixed), so a rebuild on
+      # a fresh base image clears them. Accepted exceptions belong in .trivyignore,
+      # each with a reason. The scan runs before the push step on purpose.
       - name: Trivy scan
         id: trivy
         # Pinned to an immutable commit SHA, see GHSA-69fq-xp46-6x23.
@@ -264,7 +317,7 @@ jobs:
           image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
           format: 'json'
           output: 'trivy-${{ matrix.tool }}-${{ matrix.arch }}.json'
-          exit-code: '0'
+          exit-code: '1'
           ignore-unfixed: true
           # Lists every package, so a clean scan still proves which targets it covered.
           list-all-pkgs: true
@@ -275,7 +328,8 @@ jobs:
           timeout: '10m'
 
       # Proves the report is valid and covers OS and Python packages: an unreadable
-      # report or a scan of nothing must not read as "0 findings". Findings do not fail.
+      # report or a scan of nothing must not read as "0 findings". The scan step
+      # above is what fails on findings; this one still lists them in the summary.
       - name: Summarize Trivy report
         if: ${{ !cancelled() && steps.trivy.conclusion != 'skipped' }}
         env:
@@ -286,6 +340,35 @@ jobs:
           python3 .github/scripts/trivy_report.py status "trivy-${TOOL}-${ARCH}.json" \
             --expect-class os-pkgs --expect-class lang-pkgs \
             --summary-title "Trivy (${TOOL}, ${ARCH})" --list 20 >> "$GITHUB_STEP_SUMMARY"
+
+      # Also on a failed scan, so the findings behind a red run stay inspectable.
+      - name: Upload Trivy findings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: trivy-${{ matrix.tool }}-${{ matrix.arch }}
+          path: trivy-${{ matrix.tool }}-${{ matrix.arch }}.json
+          retention-days: 14
+          if-no-files-found: warn
+
+      # Declared before the push, so cleanup-arch-tags removes the fragment even when
+      # the push or a later job fails half-way.
+      - name: Declare fragment tag
+        env:
+          TOOL: ${{ matrix.tool }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p intents
+          printf '%s' "${TOOL}-${ARCH}" > "intents/${TOOL}-${ARCH}"
+
+      - name: Upload fragment intent
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fragment-intent-${{ matrix.tool }}-${{ matrix.arch }}
+          path: intents/${{ matrix.tool }}-${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Push tested image and record registry digest
         env:
@@ -313,75 +396,22 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Upload Trivy findings
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: trivy-${{ matrix.tool }}-${{ matrix.arch }}
-          path: trivy-${{ matrix.tool }}-${{ matrix.arch }}.json
-          retention-days: 14
-          if-no-files-found: warn
-
-  manifest:
-    name: Publish ${{ matrix.tool }} manifest
-    needs: [meta, build]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment: release
-    strategy:
-      fail-fast: false
-      matrix:
-        tool:
-          - abuse-reporter
-          - metrics-exporter
-    env:
-      IMAGE_NAME: ${{ format('{0}/crowdsec-toolbox', secrets.DOCKERHUB_USERNAME) }}
-    steps:
-      - name: Checkout job helper
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-      # Before the banner: the helper scripts need the requires-python interpreter.
-      - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-        with:
-          python-version: '3.14'
-      - name: Agent banner and job temp directory
-        run: python3 .github/scripts/ci_job_setup.py
-
-      - name: Download digests
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          pattern: digest-${{ matrix.tool }}-*
-          path: digests/
-          merge-multiple: true
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      # The public version and latest tags remain untouched until promotion.
-      - name: Create and verify candidate manifest
-        env:
-          VERSION: ${{ needs.meta.outputs.version }}
-          RUN_ID: ${{ github.run_id }}
-          TOOL: ${{ matrix.tool }}
-          DIGEST_DIR: digests
-          IMAGE_NAME: ${{ env.IMAGE_NAME }}
-        run: python3 .github/scripts/release_tags.py create-candidate
-
-  promote:
-    name: Promote verified release manifests
-    needs: [meta, manifest]
-    runs-on: ubuntu-24.04
+  # One job for both tools: both indexes pass a dry run before the first public write,
+  # so one git tag still releases both tools or neither.
+  create-manifest:
+    name: Publish version and latest tags
+    needs: [meta, build, gate]
+    if: >-
+      !cancelled() &&
+      needs.build.result == 'success' &&
+      needs.gate.result == 'success'
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
     permissions:
       contents: read
-    env:
-      IMAGE_NAME: ${{ format('{0}/crowdsec-toolbox', secrets.DOCKERHUB_USERNAME) }}
+    outputs:
+      latest_published: ${{ steps.publish.outputs.latest_published }}
     steps:
       - name: Checkout job helper
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -395,6 +425,9 @@ jobs:
           python-version: '3.14'
       - name: Agent banner and job temp directory
         run: python3 .github/scripts/ci_job_setup.py
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
 
       - name: Download build digests
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
@@ -403,29 +436,29 @@ jobs:
           path: digests/
           merge-multiple: true
 
-      - name: Promote verified manifests
+      # The version tags are written from the build digests even when they exist: a
+      # rebuilt version replaces its image. `-latest` is decided on a fresh tag listing.
+      - name: Publish and verify release tags
+        id: publish
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           VERSION: ${{ needs.meta.outputs.version }}
-          RUN_ID: ${{ github.run_id }}
           DIGEST_DIR: digests
-          IMAGE_NAME: ${{ env.IMAGE_NAME }}
-          META_IS_NEWEST: ${{ needs.meta.outputs.is_newest }}
-        run: python3 .github/scripts/release_tags.py promote
+          IMAGE_NAME: ${{ format('{0}/crowdsec-toolbox', secrets.DOCKERHUB_USERNAME) }}
+        run: python3 .github/scripts/release_tags.py publish
 
-  cleanup:
-    name: Remove ${{ matrix.tool }} arch fragment tags
-    needs: [meta, manifest, promote]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  # Always, also after a failed build or publication: the fragment tags exist only as
+  # imagetools sources. Only the declared ones are deleted; a failure blocks the release.
+  cleanup-arch-tags:
+    name: Remove architecture fragment tags
+    needs: [meta, build, create-manifest]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: release
-    strategy:
-      fail-fast: false
-      matrix:
-        tool:
-          - abuse-reporter
-          - metrics-exporter
+    permissions:
+      contents: read
     steps:
       - name: Checkout job helper
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -440,58 +473,82 @@ jobs:
       - name: Agent banner and job temp directory
         run: python3 .github/scripts/ci_job_setup.py
 
-      # The per-architecture tags exist only so imagetools has immutable sources
-      # to combine. Once the manifest is published and verified they are noise in
-      # the Docker Hub tag list; the digests they pointed at stay referenced by
-      # the manifest, so deleting the tags removes nothing real.
-      - name: Delete architecture tags
+      - name: Download fragment intents
+        id: intents
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: fragment-intent-*
+          path: intents/
+          merge-multiple: true
+
+      # A failed download would hide pushed fragments, so it fails instead of reading as "none".
+      - name: Delete declared fragment tags
+        env:
+          INTENTS_OUTCOME: ${{ steps.intents.outcome }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          INTENT_DIR: intents
+        run: |
+          set -euo pipefail
+          if [[ "$INTENTS_OUTCOME" != "success" ]]; then
+            echo "::error::the fragment intents could not be downloaded; fragment tags may remain"
+            exit 1
+          fi
+          python3 .github/scripts/release_tags.py delete-fragments
+
+  # Docker Hub keeps only the newest release. Runs only once both `-latest` tags moved
+  # to this version; the script re-lists the tags and verifies that itself.
+  cleanup-dockerhub-tags:
+    name: Remove older releases
+    needs: [meta, create-manifest, cleanup-arch-tags]
+    if: >-
+      !cancelled() &&
+      needs.create-manifest.result == 'success' &&
+      needs.cleanup-arch-tags.result == 'success' &&
+      needs.create-manifest.outputs.latest_published == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout job helper
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      # Before the banner: the helper scripts need the requires-python interpreter.
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - name: Agent banner and job temp directory
+        run: python3 .github/scripts/ci_job_setup.py
+
+      - name: Delete older release tags
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           VERSION: ${{ needs.meta.outputs.version }}
-          RUN_ID: ${{ github.run_id }}
-          TOOL: ${{ matrix.tool }}
-        run: |
-          set -euo pipefail
-          hub_token="$(
-            jq -nc --arg username "$DOCKERHUB_USERNAME" --arg password "$DOCKERHUB_TOKEN" \
-              '{username: $username, password: $password}' \
-            | curl -fsSL -H 'Content-Type: application/json' -d @- \
-                'https://hub.docker.com/v2/users/login/' \
-            | jq -r '.token // .access_token // empty'
-          )"
-          [[ -n "$hub_token" ]] || { echo "ERROR: failed to obtain a Docker Hub API token"; exit 1; }
-
-          base="https://hub.docker.com/v2/namespaces/${DOCKERHUB_USERNAME}/repositories/crowdsec-toolbox/tags"
-          for tag in "${TOOL}-${VERSION}-amd64" "${TOOL}-${VERSION}-arm64" \
-            "${TOOL}-candidate-${RUN_ID}"; do
-            status="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
-              -H "Authorization: Bearer ${hub_token}" "${base}/${tag}")"
-            case "$status" in
-              204|202) echo "deleted ${tag}" ;;
-              404)     echo "skipped ${tag} (not present)" ;;
-              *)       echo "WARNING: deleting ${tag} returned HTTP ${status}" ;;
-            esac
-          done
+        run: python3 .github/scripts/release_tags.py prune
 
   release:
     name: Create GitHub Release
-    needs: [meta, promote, cleanup]
-    # A verified promotion is what a release documents. Tag cleanup is cosmetic,
-    # so a warning there must not suppress the notes - but a cancelled run must.
-    # Without a status function GitHub adds an implicit success() over needs,
-    # which a skipped dependency would not satisfy.
+    needs: [meta, create-manifest, cleanup-arch-tags, cleanup-dockerhub-tags]
+    # A skipped prune (prerelease, older re-run) must not suppress the release, a failed
+    # one must. Without a status function GitHub adds an implicit success() over needs.
     if: >-
       !cancelled() &&
-      needs.promote.result == 'success' &&
-      needs.cleanup.result != 'cancelled'
-    runs-on: ubuntu-24.04
+      needs.create-manifest.result == 'success' &&
+      needs.cleanup-arch-tags.result == 'success' &&
+      needs.cleanup-dockerhub-tags.result != 'failure'
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
     permissions:
       contents: write
-    env:
-      IMAGE_NAME: ${{ format('{0}/crowdsec-toolbox', secrets.DOCKERHUB_USERNAME) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -505,6 +562,13 @@ jobs:
       - name: Agent banner and job temp directory
         run: python3 .github/scripts/ci_job_setup.py
 
+      # Mandatory: the notes embed the verdict of every scanned image, so a missing
+      # report stops the release notes instead of being left out.
+      - name: Download Trivy reports
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: trivy-*
+          path: trivy-reports/
       # Appended to every release's notes as a rough size/composition signal.
       # Counts the checked-out tree at the release commit, not the whole
       # history, so it reflects exactly what this tag ships.
@@ -524,18 +588,28 @@ jobs:
           RELEASE_NOTES_FILE: ${{ runner.temp }}/release-notes.md
         run: |
           set -euo pipefail
+          trivy_args=()
+          for tool in abuse-reporter metrics-exporter; do
+            for arch in amd64 arm64; do
+              trivy_args+=(--trivy-report "${tool}/${arch}=trivy-reports/trivy-${tool}-${arch}/trivy-${tool}-${arch}.json")
+            done
+          done
           python3 .github/scripts/release_notes.py \
             --version "$VERSION" \
             --abuse-changelog crowdsec-abuse-reporter/CHANGELOG.md \
             --metrics-changelog crowdsec-metrics-exporter/CHANGELOG.md \
             --cloc-file "$CLOC_OUTPUT_FILE" \
+            "${trivy_args[@]}" \
             --output "$RELEASE_NOTES_FILE"
 
-      - name: Create or update the release
+      # Replaces every release of the tag (drafts included) with a fresh draft, attaches
+      # the four Trivy reports, checks the asset list, and only then publishes it.
+      - name: Replace the release
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           VERSION: ${{ needs.meta.outputs.version }}
           RELEASE_NOTES_FILE: ${{ runner.temp }}/release-notes.md
+          LATEST_PUBLISHED: ${{ needs.create-manifest.outputs.latest_published }}
         with:
           # RELEASE_TOKEN rather than the default token on purpose: a release
           # created with GITHUB_TOKEN does not emit a `release` event, so no
@@ -543,10 +617,73 @@ jobs:
           github-token: ${{ secrets.RELEASE_TOKEN }}
           script: |
             const { publishRelease } = require('./.github/scripts/release_publish.cjs');
+            const trivyReports = [];
+            for (const tool of ['abuse-reporter', 'metrics-exporter']) {
+              for (const arch of ['amd64', 'arm64']) {
+                const name = `trivy-${tool}-${arch}.json`;
+                trivyReports.push({ name, path: `trivy-reports/trivy-${tool}-${arch}/${name}` });
+              }
+            }
             await publishRelease({
               github,
               context,
               core,
               version: process.env.VERSION,
               releaseNotesFile: process.env.RELEASE_NOTES_FILE,
+              latestPublished: process.env.LATEST_PUBLISHED === 'true',
+              trivyReports,
             });
+
+  # Last job: deletes every snapshot digest that no tag reaches any more (the replaced
+  # version index and its children, a replaced `-latest`, deleted fragments). It also
+  # runs after a failed gate, because the build legs pushed fragments that are now gone.
+  prune-replaced:
+    name: Prune replaced registry objects
+    needs: [meta, gate, build, create-manifest, cleanup-arch-tags, cleanup-dockerhub-tags, release]
+    if: >-
+      !cancelled() &&
+      ((needs.create-manifest.result == 'success' && needs.release.result == 'success') ||
+       (needs.gate.result == 'failure' && needs.build.result == 'success' &&
+        needs.cleanup-arch-tags.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout job helper
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      # Before the banner: the helper scripts need the requires-python interpreter.
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - name: Agent banner and job temp directory
+        run: python3 .github/scripts/ci_job_setup.py
+
+      - name: Download registry snapshot
+        id: snapshot
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: registry-before
+          path: ${{ runner.temp }}/snapshot
+
+      # Without a snapshot nothing is known to be replaced, so nothing is deleted.
+      - name: Delete replaced objects
+        env:
+          SNAPSHOT_OUTCOME: ${{ steps.snapshot.outcome }}
+          SNAPSHOT_FILE: ${{ runner.temp }}/snapshot/registry-before.json
+          IMAGE_NAME: ${{ format('{0}/crowdsec-toolbox', secrets.DOCKERHUB_USERNAME) }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$SNAPSHOT_OUTCOME" != "success" || ! -s "$SNAPSHOT_FILE" ]]; then
+            echo "::notice::no registry snapshot from before the run; replaced objects stay until the next release"
+            exit 0
+          fi
+          python3 .github/scripts/prune_replaced.py prune "$SNAPSHOT_FILE"

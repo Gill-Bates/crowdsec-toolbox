@@ -38,17 +38,22 @@ changing anything here.
 - All third-party imports must be declared in the `default` group
   of this tool's own `pyproject.toml`. There is no root manifest - every
   component in the repository owns its own (see `../AGENTS.md`).
-- **`app/influxdb.py` is on `requests`, `app/questdb.py` is on `httpx`.**
-  Its sibling `crowdsec-abuse-reporter` uses `httpx` throughout; this tool is mixed on
-  purpose. `app/influxdb.py` builds a hardened `TLS12Adapter` on top of a
-  `urllib3` SSL context. Do not "modernize" it to httpx as a side effect of
-  another change — that would drop the custom cipher/TLS-version handling.
-- **`app/questdb.py`** sends the same InfluxDB Line Protocol payload
-  (built by `app/influxdb.py`'s `format_influxdb_line_protocol()`) to
-  QuestDB's ILP-over-HTTP `/write` endpoint, over an `httpx.Client` call —
-  no TLS hardening, since QuestDB's endpoint has no equivalent cipher/version
-  requirement. Do not point it at `TLS12Adapter`; that adapter is
-  `requests`/`urllib3`-specific and targets the InfluxDB endpoint only.
+- **Both backends and the LAPI client are shared packages on `httpx2`.** `app/influxdb.py` binds
+  `gillbates-influxdb-client` (`InfluxDBClient`, `hardened_tls_context`) and keeps only
+  the exporter's own line-protocol assembly. The TLS hardening (TLS 1.2 to 1.3,
+  `INFLUXDB_CIPHERS`, `INFLUXDB_VALIDATE_CERTIFICATE`) is a `hardened_tls_context` passed
+  as `ssl_context`; keep it when changing the transport.
+- The package rejects credentials over plain HTTP to a non-loopback host or over unverified
+  HTTPS unless `allow_insecure=True`. The exporter sets it on purpose: the documented
+  behavior is that such settings only warn (`warn_insecure_transport()`).
+- `send_to_influxdb()` uses `NO_RETRY` (one attempt per batch, the next run resends),
+  batches at 5000 lines and confirms only HTTP 204. Field values keep the exporter's
+  untyped form (no `i` suffix): a typed integer would conflict with existing buckets and
+  QuestDB columns, so the package's `format_line()` is not used.
+- **`app/questdb.py`** sends the same line protocol (built by `app/influxdb.py`'s
+  `format_influxdb_line_protocol()`) through `gillbates-questdb-client`, without TLS hardening.
+  `send_to_questdb()` passes `retries=_WRITE_RETRIES` (3): transport errors, HTTP 429 and 5xx are
+  retried; this is safe because `main.py` runs the dedup gate before the first write.
 - `main.py` selects the backend via `METRICS_BACKEND` (`influxdb2` default,
   or `questdb`; any other value aborts at config import) and calls `warn_insecure_transport()` for
   `influxdb2`: plain HTTP or `INFLUXDB_VALIDATE_CERTIFICATE=false` only warns,
@@ -99,15 +104,15 @@ local smoke test; do not add tests that need the network.
   materialized rollup view. The rollup definitions sit next to the dedup keys
   (`main.ALERT_ROLLUP`, `app.events.ROLLUP`); the events table has none on
   purpose (see `app/AGENTS.md`). `apply_questdb_retention()` verifies the rollup, sets
-  the raw TTL and only then publishes the state. The abuse reporter has identical copies
-  (`test_shared_code.py`).
-- QuestDB 10.x is the only supported release line; there is no fallback for
+  the raw TTL and only then publishes the state. Both tools take these gates from the
+  external `gillbates-questdb-client` package.
+- QuestDB 10 or newer is required (the package's minimum major); there is no fallback for
   older servers. `main()` calls `ensure_questdb_version()` (`SELECT build()` over
-  `/exec`, major must be `10`) before the LAPI fetch and returns `1` with one
+  `/exec`, major must be at least `10`) before the LAPI fetch and returns `1` with one
   ERROR line when it fails or cannot be read; nothing is written. It is skipped
   for `influxdb2`. The entrypoint loop keeps retrying every interval.
 - Failure paths print via `logger.print_error()` and return early;
-  `main()` returns the exit code (`0` success or nothing new, `1` QuestDB not 10.x, LAPI
+  `main()` returns the exit code (`0` success or nothing new, `1` QuestDB older than 10, LAPI
   fetch, backend write, dedup gate or configured TTL failed, or the data is incomplete:
   fetch ceiling reached, alert/event without a usable timestamp or a valid id; valid records are still exported) and `__main__` passes it to
   `sys.exit()`.
@@ -127,17 +132,18 @@ anything on it; the real abuse-contact resolution lives in `crowdsec-abuse-repor
 ### Internal
 - `app/AGENTS.md` — per-module rules for the application code
 - `../crowdsec-abuse-reporter/` — the other CrowdSec consumer; unrelated code, different
-  data path (its own LAPI client and credentials)
+  data path (the same LAPI client package, its own credentials)
 
 ### External
 - A CrowdSec instance whose Local API is reachable over HTTP, plus watcher
   credentials (no Docker CLI or socket is used)
-- InfluxDB 2.x write endpoint, or a QuestDB 10.x instance with ILP-over-HTTP
+- InfluxDB 2.x write endpoint, or a QuestDB 10 or newer instance with ILP-over-HTTP
   enabled
-- `requests` + `urllib3` — `default` group
-- `httpx` — declared in the `default` group, used only by
-  `app/questdb.py`
-- `settings.env` loading (`config.py`) and coloured console output (`logger.py`) use
-  only the stdlib — no `python-dotenv` or `colorama` dependency
+- `gillbates-crowdsec-lapi-client` — LAPI client (credentials, watcher login, retries, escalating alert fetch), pinned the same way; its `httpx2` dependency also serves the other clients
+- `gillbates-influxdb-client` — InfluxDB 2.x write client (hardened TLS context, batching, status classification, escaping), pinned the same way
+- `gillbates-logging` — logging core, git URL pinned by tag in `[project].dependencies` (private repository)
+- `gillbates-questdb-client` — QuestDB client (writes, `/exec`, dedup gate, TTL, rollup retention), pinned the same way
+- `gillbates-shutdown-handler` — SIGINT/SIGTERM handling in `main.py`, pinned the same way
+- `settings.env` loading (`config.py`) uses only the stdlib; coloured console output (`logger.py`) comes from the external `gillbates-logging` package — no `python-dotenv` or `colorama` dependency
 
 <!-- MANUAL: Any manually added notes below this line are preserved on regeneration -->

@@ -4,7 +4,12 @@
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 #
 
-"""Create, verify and promote Docker Hub candidate tags for releases."""
+"""Publish, verify and clean up the Docker Hub release tags of both tools.
+
+Subcommands: ``publish`` (version tags, then `-latest` when stable and newest), ``delete-fragments``
+(declared `<tool>-<version>-<arch>` tags), ``prune`` (older releases after a verified `-latest`) and
+``record-pushed-digest``.
+"""
 
 import argparse
 import json
@@ -38,6 +43,8 @@ REQUEST_TIMEOUT_SECONDS = 15
 REQUEST_ATTEMPTS = 5
 RETRY_DELAY_SECONDS = 2
 MAX_TAG_PAGES = 10_000
+PRUNE_POLL_ATTEMPTS = 12
+PRUNE_POLL_SECONDS = 5
 INSPECT_FORMAT = "{{json .Manifest}}"
 VersionKey = tuple[tuple[int, int, int], tuple[int, tuple[tuple[int, int, str], ...]]]
 
@@ -66,7 +73,7 @@ _DOCKERHUB_OPENER = build_opener(_DockerHubRedirectHandler())
 
 
 class ReleaseTagsError(Exception):
-    """A release tag listing, candidate, or promotion could not be verified."""
+    """A release tag listing, publication, or deletion could not be verified."""
 
 
 def version_key(version: str) -> VersionKey | None:
@@ -115,21 +122,6 @@ def newer_stable_release_tags(version: str, published_tags: list[str] | tuple[st
     )
 
 
-def _log_newest(version: str, newer: list[str]) -> None:
-    if newer:
-        log("info", f"Newer published release tags exist; {version} will not move -latest.")
-    else:
-        log("info", f"{version} is the newest published release.")
-
-
-def candidate_tag(tool: str, run_id: str) -> str:
-    if tool not in TOOLS:
-        raise ReleaseTagsError(f"unsupported tool: {tool}")
-    if not run_id.isdigit():
-        raise ReleaseTagsError("GITHUB_RUN_ID must contain only digits")
-    return f"{tool}-candidate-{run_id}"
-
-
 def expected_manifest(digest_dir: Path, tool: str) -> dict[str, str]:
     if tool not in TOOLS:
         raise ReleaseTagsError(f"unsupported tool: {tool}")
@@ -158,6 +150,21 @@ def parse_manifest_inspection(output: str) -> tuple[str, dict[str, str]]:
     descriptors = manifest.get("manifests")
     if not isinstance(index_digest, str) or DIGEST_RE.fullmatch(index_digest) is None:
         raise ReleaseTagsError("registry index has no valid manifest digest")
+    return index_digest, _platform_entries(descriptors)
+
+
+def parse_dry_run_index(output: str) -> dict[str, str]:
+    """Parse the raw OCI index `imagetools create --dry-run` prints instead of writing it."""
+    try:
+        index = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise ReleaseTagsError("imagetools dry run returned invalid JSON") from exc
+    if not isinstance(index, dict):
+        raise ReleaseTagsError("imagetools dry run did not return an index object")
+    return _platform_entries(index.get("manifests"))
+
+
+def _platform_entries(descriptors: object) -> dict[str, str]:
     if not isinstance(descriptors, list):
         raise ReleaseTagsError("registry index has no manifest list")
     entries: dict[str, str] = {}
@@ -180,7 +187,7 @@ def parse_manifest_inspection(output: str) -> tuple[str, dict[str, str]]:
         if DIGEST_RE.fullmatch(digest) is None:
             raise ReleaseTagsError(f"registry index contains an invalid digest for {platform_name}")
         entries[platform_name] = digest
-    return index_digest, entries
+    return entries
 
 
 def parse_push_digest(output: str) -> str:
@@ -195,9 +202,7 @@ def verify_manifest(expected: dict[str, str], actual: dict[str, str], reference:
     if actual != expected:
         expected_text = ", ".join(f"{key}={value}" for key, value in sorted(expected.items()))
         actual_text = ", ".join(f"{key}={value}" for key, value in sorted(actual.items())) or "none"
-        raise ReleaseTagsError(
-            f"candidate {reference} does not match the build digests: {actual_text} != {expected_text}"
-        )
+        raise ReleaseTagsError(f"index {reference} does not match the build digests: {actual_text} != {expected_text}")
 
 
 def docker_command(arguments: list[str], *, input_text: str | None = None, timeout: int = 180) -> str:
@@ -226,25 +231,12 @@ def tag_manifest(image: str, tag: str, digest: str) -> None:
     docker_command(["buildx", "imagetools", "create", "--tag", f"{image}:{tag}", f"{image}@{digest}"])
 
 
-def create_candidate(image: str, tool: str, version: str, run_id: str, digest_dir: Path) -> str:
-    expected = expected_manifest(digest_dir, tool)
-    if version_key(version) is None:
-        raise ReleaseTagsError(f"unparseable release version: {version}")
-    tag = candidate_tag(tool, run_id)
-    reference = f"{image}:{tag}"
-    sources = [f"{image}@{expected[f'linux/{arch}']}" for arch in ARCHES]
-    docker_command(["buildx", "imagetools", "create", "--tag", reference, *sources])
-    index_digest, actual = inspect_manifest(reference)
-    verify_manifest(expected, actual, reference)
-    log("info", f"Created and verified candidate {tag} ({index_digest}).")
-    return index_digest
-
-
 def _request_json(
     url: str,
     *,
     headers: dict[str, str],
     body: bytes | None = None,
+    method: str | None = None,
     attempts: int = REQUEST_ATTEMPTS,
 ) -> tuple[int, dict[str, Any] | None]:
     try:
@@ -261,11 +253,17 @@ def _request_json(
     ):
         raise ReleaseTagsError("Docker Hub API URL is not an approved HTTPS endpoint")
     request = Request(url, data=body, headers=headers)  # noqa: S310 URL was restricted to HTTPS hub.docker.com above
+    if method is not None:
+        request.method = method
     for attempt in range(attempts):
         try:
             with _DOCKERHUB_OPENER.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                raw = response.read()
+                # A successful DELETE answers 202/204 without a body.
+                if not raw.strip():
+                    return response.status, None
                 try:
-                    payload = json.loads(response.read())
+                    payload = json.loads(raw)
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise ReleaseTagsError("Docker Hub API returned invalid JSON") from exc
                 return response.status, payload if isinstance(payload, dict) else None
@@ -296,27 +294,20 @@ def dockerhub_token(username: str, password: str) -> str:
     return token
 
 
-def tag_exists(username: str, token: str, tag: str) -> bool:
-    """Direct tag lookup; 404 means the tag is free, any other failure raises (fail closed)."""
-    if NAMESPACE_RE.fullmatch(username) is None or TAG_RE.fullmatch(tag) is None:
-        raise ReleaseTagsError("Docker Hub tag lookup got a malformed namespace or tag")
-    url = f"https://hub.docker.com/v2/namespaces/{username}/repositories/crowdsec-toolbox/tags/{tag}"
-    status, payload = _request_json(url, headers={"Authorization": f"Bearer {token}"})
-    if status == 404:
-        return False
-    if status != 200 or payload is None:
-        raise ReleaseTagsError(f"Docker Hub tag lookup for {tag} failed (HTTP {status})")
-    return True
-
-
-def list_published_tags(username: str, password: str, *, allow_empty: bool) -> list[str]:
-    token = dockerhub_token(username, password)
-
+def _tags_url(username: str, tag: str = "") -> str:
+    if NAMESPACE_RE.fullmatch(username) is None or (tag and TAG_RE.fullmatch(tag) is None):
+        raise ReleaseTagsError("Docker Hub request got a malformed namespace or tag")
     base = f"https://hub.docker.com/v2/namespaces/{username}/repositories/crowdsec-toolbox/tags"
+    return f"{base}/{tag}" if tag else base
+
+
+def list_tag_digests(username: str, password: str) -> dict[str, str | None]:
+    """Complete tag listing with digests; any incomplete answer raises (fail closed)."""
+    token = dockerhub_token(username, password)
+    base = _tags_url(username)
     next_url = f"{base}?page_size=100"
     visited: set[str] = set()
-    tags: list[str] = []
-    first_page = True
+    tags: dict[str, str | None] = {}
     while next_url:
         parsed = urlsplit(next_url)
         if parsed.scheme != "https" or parsed.netloc != "hub.docker.com" or parsed.path != urlsplit(base).path:
@@ -325,9 +316,6 @@ def list_published_tags(username: str, password: str, *, allow_empty: bool) -> l
             raise ReleaseTagsError("Docker Hub tag listing pagination did not finish")
         visited.add(next_url)
         status, page = _request_json(next_url, headers={"Authorization": f"Bearer {token}"})
-        if status == 404 and first_page and allow_empty:
-            log("info", "No Docker Hub repository exists yet; treating this as the first release.")
-            return []
         if status != 200 or page is None:
             raise ReleaseTagsError(f"Docker Hub tag listing failed (HTTP {status})")
         results = page.get("results")
@@ -336,7 +324,8 @@ def list_published_tags(username: str, password: str, *, allow_empty: bool) -> l
         for result in results:
             if not isinstance(result, dict) or not isinstance(result.get("name"), str):
                 raise ReleaseTagsError("Docker Hub returned a malformed tag entry")
-            tags.append(result["name"])
+            digest = result.get("digest")
+            tags[result["name"]] = digest if isinstance(digest, str) and DIGEST_RE.fullmatch(digest) else None
         page_next = page.get("next")
         if page_next in (None, "", "null"):
             next_url = ""
@@ -344,151 +333,184 @@ def list_published_tags(username: str, password: str, *, allow_empty: bool) -> l
             next_url = page_next
         else:
             raise ReleaseTagsError("Docker Hub returned a malformed pagination cursor")
-        first_page = False
     return tags
 
 
-def publish_verified_version_tag(
-    image: str,
-    tool: str,
-    version: str,
-    candidate_digest: str,
-    expected: dict[str, str],
-    *,
-    already_published: bool,
-    exists: Callable[[str], bool],
-    inspect: Callable[[str], tuple[str, dict[str, str]]],
-    tag: Callable[[str, str, str], None],
-) -> None:
-    if version_key(version) is None or DIGEST_RE.fullmatch(candidate_digest) is None:
-        raise ReleaseTagsError("cannot promote an invalid release version or candidate digest")
-
-    version_tag = f"{tool}-{version}"
-    reference = f"{image}:{version_tag}"
-    # The tag list may be stale; a direct lookup right before the write decides.
-    if already_published or exists(version_tag):
-        verify_existing_version_tag(image, version_tag, candidate_digest, expected, inspect)
-        log("info", f"Version tag {version_tag} already references the verified candidate digest.")
-        return
-
-    tag(image, version_tag, candidate_digest)
-    published_digest, published_entries = inspect(reference)
-    verify_manifest(expected, published_entries, reference)
-    if published_digest != candidate_digest:
-        raise ReleaseTagsError(f"version tag {version_tag} does not reference the verified candidate digest")
-    log("info", f"Promoted verified candidate to {version_tag}.")
+def list_published_tags(username: str, password: str) -> list[str]:
+    return list(list_tag_digests(username, password))
 
 
-def verify_existing_version_tag(
-    image: str,
-    version_tag: str,
-    candidate_digest: str,
-    expected: dict[str, str],
-    inspect: Callable[[str], tuple[str, dict[str, str]]],
-) -> None:
-    reference = f"{image}:{version_tag}"
-    published_digest, published_entries = inspect(reference)
-    verify_manifest(expected, published_entries, reference)
-    if published_digest != candidate_digest:
-        raise ReleaseTagsError(f"version tag {version_tag} already points to a different digest")
+def index_sources(image: str, expected: dict[str, str]) -> list[str]:
+    return [f"{image}@{expected[f'linux/{arch}']}" for arch in ARCHES]
+
+
+def dry_run_index(image: str, tag: str, sources: list[str]) -> dict[str, str]:
+    output = docker_command(["buildx", "imagetools", "create", "--dry-run", "--tag", f"{image}:{tag}", *sources])
+    return parse_dry_run_index(output)
+
+
+def create_index(image: str, tag: str, sources: list[str]) -> None:
+    docker_command(["buildx", "imagetools", "create", "--tag", f"{image}:{tag}", *sources])
 
 
 def publish_latest_tag(
     image: str,
     tool: str,
-    candidate_digest: str,
+    index_digest: str,
     expected: dict[str, str],
     *,
     inspect: Callable[[str], tuple[str, dict[str, str]]],
     tag: Callable[[str, str, str], None],
 ) -> None:
     latest_tag = f"{tool}-latest"
-    tag(image, latest_tag, candidate_digest)
+    tag(image, latest_tag, index_digest)
     latest_digest, latest_entries = inspect(f"{image}:{latest_tag}")
     verify_manifest(expected, latest_entries, f"{image}:{latest_tag}")
-    if latest_digest != candidate_digest:
-        raise ReleaseTagsError(f"latest tag {latest_tag} does not reference the verified candidate digest")
-    log("info", f"Moved {latest_tag} to the verified candidate.")
+    if latest_digest != index_digest:
+        raise ReleaseTagsError(f"latest tag {latest_tag} does not reference the verified version index")
+    log("info", f"Moved {latest_tag} to the verified version index.")
 
 
-def verify_candidates(
-    image: str,
-    run_id: str,
-    expected_by_tool: dict[str, dict[str, str]],
-    inspect: Callable[[str], tuple[str, dict[str, str]]],
-) -> dict[str, str]:
-    digests: dict[str, str] = {}
-    for tool in TOOLS:
-        reference = f"{image}:{candidate_tag(tool, run_id)}"
-        digest, actual = inspect(reference)
-        verify_manifest(expected_by_tool[tool], actual, reference)
-        digests[tool] = digest
-        log("info", f"Verified candidate index for {tool} ({digest}).")
-    return digests
-
-
-def promote_release(
+def publish_release(
     image: str,
     version: str,
-    run_id: str,
     digest_dir: Path,
-    list_tags: Callable[[], list[str]],
+    *,
+    dry_run: Callable[[str, str, list[str]], dict[str, str]],
+    create: Callable[[str, str, list[str]], None],
     inspect: Callable[[str], tuple[str, dict[str, str]]],
+    list_tags: Callable[[], list[str]],
     tag: Callable[[str, str, str], None],
-    exists: Callable[[str], bool],
 ) -> bool:
-    """Verify every candidate, refresh registry state, then publish public tags."""
+    """Write both version tags, then both `-latest` tags when stable and newest; True when they moved."""
     if version_key(version) is None:
         raise ReleaseTagsError(f"unparseable release version: {version}")
     expected_by_tool = {tool: expected_manifest(digest_dir, tool) for tool in TOOLS}
-    initial_candidate_digests = verify_candidates(image, run_id, expected_by_tool, inspect)
-
-    published_tags = list_tags()
-    newer = newer_stable_release_tags(version, published_tags)
-    is_newest = not newer
-    candidate_digests = verify_candidates(image, run_id, expected_by_tool, inspect)
-    if candidate_digests != initial_candidate_digests:
-        raise ReleaseTagsError("candidate indexes changed while re-reading the Docker Hub release list")
-    _log_newest(version, newer)
-
-    existing_version_tags = {tool: f"{tool}-{version}" in published_tags for tool in TOOLS}
+    # Both indexes are checked before the first public write, so one tag still releases both tools or neither.
     for tool in TOOLS:
-        if existing_version_tags[tool]:
-            verify_existing_version_tag(
-                image,
-                f"{tool}-{version}",
-                candidate_digests[tool],
-                expected_by_tool[tool],
-                inspect,
-            )
+        entries = dry_run(image, f"{tool}-{version}", index_sources(image, expected_by_tool[tool]))
+        verify_manifest(expected_by_tool[tool], entries, f"{image}:{tool}-{version} (dry run)")
 
+    index_digests: dict[str, str] = {}
     for tool in TOOLS:
-        publish_verified_version_tag(
-            image,
-            tool,
-            version,
-            candidate_digests[tool],
-            expected_by_tool[tool],
-            already_published=existing_version_tags[tool],
-            exists=exists,
-            inspect=inspect,
-            tag=tag,
+        version_tag = f"{tool}-{version}"
+        reference = f"{image}:{version_tag}"
+        # Written unconditionally: a rebuild of a published version replaces its image.
+        create(image, version_tag, index_sources(image, expected_by_tool[tool]))
+        index_digest, entries = inspect(reference)
+        verify_manifest(expected_by_tool[tool], entries, reference)
+        index_digests[tool] = index_digest
+        log("info", f"Published and verified {version_tag} ({index_digest}).")
+
+    if "-" in version:
+        log("info", f"Skipped -latest tags for prerelease {version}.")
+        return False
+    newer = newer_stable_release_tags(version, list_tags())
+    if newer:
+        log("info", f"Newer stable releases exist ({', '.join(newer)}); {version} does not move -latest.")
+        return False
+    for tool in TOOLS:
+        publish_latest_tag(image, tool, index_digests[tool], expected_by_tool[tool], inspect=inspect, tag=tag)
+    return True
+
+
+def parse_fragment_intents(intent_dir: Path) -> list[tuple[str, str]]:
+    """Read the `<tool>-<arch>` intent files the build legs declared before their push."""
+    if not intent_dir.is_dir():
+        return []
+    intents: list[tuple[str, str]] = []
+    for path in sorted(intent_dir.iterdir()):
+        tool, _, arch = path.name.rpartition("-")
+        if tool not in TOOLS or arch not in ARCHES:
+            raise ReleaseTagsError(f"unexpected fragment intent {path.name}")
+        intents.append((tool, arch))
+    return intents
+
+
+def delete_fragments(username: str, password: str, version: str, intents: list[tuple[str, str]]) -> list[str]:
+    """Delete each declared fragment tag; 404 is fine, any other failure raises."""
+    if not intents:
+        log("info", "No fragment tag was declared; nothing to delete.")
+        return []
+    if version_key(version) is None:
+        raise ReleaseTagsError(f"unparseable release version: {version}")
+    token = dockerhub_token(username, password)
+    deleted: list[str] = []
+    for tool, arch in intents:
+        fragment = f"{tool}-{version}-{arch}"
+        status, _ = _request_json(
+            _tags_url(username, fragment), headers={"Authorization": f"Bearer {token}"}, method="DELETE"
         )
-    if "-" not in version and is_newest:
-        for tool in TOOLS:
-            publish_latest_tag(
-                image,
-                tool,
-                candidate_digests[tool],
-                expected_by_tool[tool],
-                inspect=inspect,
-                tag=tag,
-            )
-    elif "-" in version:
-        log("info", f"Skipped latest tags for prerelease {version}.")
+        if status == 404:
+            log("info", f"Fragment tag {fragment} is already absent.")
+        elif status in (200, 202, 204):
+            log("info", f"Deleted fragment tag {fragment}.")
+            deleted.append(fragment)
+        else:
+            raise ReleaseTagsError(f"deleting fragment tag {fragment} returned HTTP {status}")
+    return deleted
+
+
+def is_legacy_candidate(tag: str) -> bool:
+    """Candidate tags of the former promotion pipeline, which no run writes any more."""
+    return any(re.fullmatch(rf"{re.escape(tool)}-candidate-[0-9]+", tag) for tool in TOOLS)
+
+
+def _older_release_tag(tag: str, current: VersionKey) -> bool:
+    for tool in TOOLS:
+        if tag.startswith(f"{tool}-"):
+            rest = tag.removeprefix(f"{tool}-")
+            break
     else:
-        log("info", "Skipped latest tags because a newer release exists.")
-    return is_newest
+        return False
+    base, _, arch = rest.rpartition("-")
+    key = version_key(base) if arch in ARCHES else version_key(rest)
+    return key is not None and key < current
+
+
+def select_deletions(version: str, tags: dict[str, str | None]) -> list[str]:
+    """Older releases and their fragments plus legacy candidates; nothing for a prerelease or when newer exist."""
+    current = version_key(version)
+    if current is None:
+        raise ReleaseTagsError(f"unparseable release version: {version}")
+    if "-" in version:
+        log("info", f"{version} is a prerelease; no older release is deleted.")
+        return []
+    newer = sorted(tag for tag in tags if (key := release_tag_key(tag)) is not None and key > current)
+    if newer:
+        log("info", f"Newer releases exist ({', '.join(newer)}); no release is deleted.")
+        return []
+    for tool in TOOLS:
+        version_digest = tags.get(f"{tool}-{version}")
+        if version_digest is None or tags.get(f"{tool}-latest") != version_digest:
+            raise ReleaseTagsError(f"{tool}-{version} and {tool}-latest are not one verified image; nothing deleted")
+    return sorted(tag for tag in tags if is_legacy_candidate(tag) or _older_release_tag(tag, current))
+
+
+def _wait_gone(username: str, token: str, tag: str) -> None:
+    for _ in range(PRUNE_POLL_ATTEMPTS):
+        status, _ = _request_json(_tags_url(username, tag), headers={"Authorization": f"Bearer {token}"})
+        if status == 404:
+            return
+        time.sleep(PRUNE_POLL_SECONDS)
+    raise ReleaseTagsError(f"tag {tag} is still listed after its deletion")
+
+
+def prune_releases(username: str, password: str, version: str) -> list[str]:
+    doomed = select_deletions(version, list_tag_digests(username, password))
+    if not doomed:
+        log("info", "No older release tag to delete.")
+        return []
+    token = dockerhub_token(username, password)
+    for tag in doomed:
+        status, _ = _request_json(
+            _tags_url(username, tag), headers={"Authorization": f"Bearer {token}"}, method="DELETE"
+        )
+        if status not in (200, 202, 204, 404):
+            raise ReleaseTagsError(f"deleting {tag} returned HTTP {status}")
+        _wait_gone(username, token, tag)
+        log("info", f"Deleted: {tag}")
+    return doomed
 
 
 def _require_env(name: str) -> str:
@@ -496,18 +518,6 @@ def _require_env(name: str) -> str:
     if not value:
         raise ReleaseTagsError(f"missing required environment variable {name}")
     return value
-
-
-def run_newest() -> int:
-    version = _require_env("VERSION")
-    username = _require_env("DOCKERHUB_USERNAME")
-    password = _require_env("DOCKERHUB_TOKEN")
-    published = list_published_tags(username, password, allow_empty=True)
-    newer = newer_stable_release_tags(version, published)
-    is_newest = not newer
-    _log_newest(version, newer)
-    write_outputs({"is_newest": str(is_newest).lower()})
-    return 0
 
 
 def run_record_pushed_digest() -> int:
@@ -524,18 +534,7 @@ def run_record_pushed_digest() -> int:
     return 0
 
 
-def run_promote() -> int:
-    version = _require_env("VERSION")
-    run_id = _require_env("RUN_ID")
-    username = _require_env("DOCKERHUB_USERNAME")
-    password = _require_env("DOCKERHUB_TOKEN")
-    image = _require_env("IMAGE_NAME")
-    digest_dir = Path(_require_env("DIGEST_DIR"))
-    current_hint = os.environ.get("META_IS_NEWEST")
-    for tool in TOOLS:
-        expected_manifest(digest_dir, tool)
-        candidate_tag(tool, run_id)
-
+def _docker_login(username: str, password: str) -> None:
     try:
         login = subprocess.run(
             ["docker", "login", "--username", username, "--password-stdin"],
@@ -550,35 +549,67 @@ def run_promote() -> int:
     if login.returncode != 0:
         raise ReleaseTagsError(f"Docker Hub login failed with exit code {login.returncode}")
 
+
+def _docker_logout() -> None:
     try:
-        token = dockerhub_token(username, password)
-        is_newest = promote_release(
+        logout = subprocess.run(
+            ["docker", "logout", "docker.io"], capture_output=True, text=True, timeout=30, check=False
+        )
+    except OSError, subprocess.SubprocessError:
+        log("warning", "Docker Hub logout could not complete.")
+    else:
+        if logout.returncode != 0:
+            log("warning", "Docker Hub logout returned a non-zero status.")
+
+
+def run_publish() -> int:
+    version = _require_env("VERSION")
+    username = _require_env("DOCKERHUB_USERNAME")
+    password = _require_env("DOCKERHUB_TOKEN")
+    image = _require_env("IMAGE_NAME")
+    digest_dir = Path(_require_env("DIGEST_DIR"))
+    for tool in TOOLS:
+        expected_manifest(digest_dir, tool)
+    _docker_login(username, password)
+    try:
+        latest_published = publish_release(
             image,
             version,
-            run_id,
             digest_dir,
-            lambda: list_published_tags(username, password, allow_empty=False),
-            inspect_manifest,
-            tag_manifest,
-            lambda name: tag_exists(username, token, name),
+            dry_run=dry_run_index,
+            create=create_index,
+            inspect=inspect_manifest,
+            list_tags=lambda: list_published_tags(username, password),
+            tag=tag_manifest,
         )
-        if current_hint in {"true", "false"} and (current_hint == "true") != is_newest:
-            log("warning", "Docker Hub release state changed since the metadata preflight; using this fresh listing.")
-        return 0
     finally:
-        try:
-            logout = subprocess.run(
-                ["docker", "logout", "docker.io"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except OSError, subprocess.SubprocessError:
-            log("warning", "Docker Hub logout could not complete.")
-        else:
-            if logout.returncode != 0:
-                log("warning", "Docker Hub logout returned a non-zero status.")
+        _docker_logout()
+    write_outputs({"latest_published": str(latest_published).lower()})
+    return 0
+
+
+def run_delete_fragments() -> int:
+    intents = parse_fragment_intents(Path(_require_env("INTENT_DIR")))
+    if not intents:
+        log("info", "No fragment tag was declared; nothing to delete.")
+        return 0
+    delete_fragments(
+        _require_env("DOCKERHUB_USERNAME"), _require_env("DOCKERHUB_TOKEN"), _require_env("VERSION"), intents
+    )
+    return 0
+
+
+def run_prune() -> int:
+    prune_releases(_require_env("DOCKERHUB_USERNAME"), _require_env("DOCKERHUB_TOKEN"), _require_env("VERSION"))
+    return 0
+
+
+COMMANDS: dict[str, Callable[[], int]] = {
+    "publish": run_publish,
+    "delete-fragments": run_delete_fragments,
+    "prune": run_prune,
+    "record-pushed-digest": run_record_pushed_digest,
+}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -586,23 +617,10 @@ def main(argv: list[str] | None = None) -> int:
     description = (__doc__ or "").strip().splitlines()[0]
     print_header(SCRIPT, description, __author__, HELP_URL)
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("command", choices=("newest", "create-candidate", "promote", "record-pushed-digest"))
+    parser.add_argument("command", choices=tuple(COMMANDS))
     args = parser.parse_args(argv)
     try:
-        if args.command == "newest":
-            return run_newest()
-        if args.command == "create-candidate":
-            create_candidate(
-                _require_env("IMAGE_NAME"),
-                _require_env("TOOL"),
-                _require_env("VERSION"),
-                _require_env("RUN_ID"),
-                Path(_require_env("DIGEST_DIR")),
-            )
-            return 0
-        if args.command == "record-pushed-digest":
-            return run_record_pushed_digest()
-        return run_promote()
+        return COMMANDS[args.command]()
     except ReleaseTagsError as exc:
         log("error", str(exc))
         return 1

@@ -31,7 +31,8 @@ except ImportError:  # dev dependency; the conformance test is skipped without i
     jsonschema = None
 
 import dns.resolver
-import httpx
+import httpx2
+from gillbates_crowdsec_lapi_client import EnrichedAlerts, LapiCredentials
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ["SMTP_PASSWORD"] = ""
@@ -49,6 +50,7 @@ from app import (
     reportbody,
 )
 from app import main as crowdsec_main
+from app.adaptive import detail_limit, lapi_timeout
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _ENTRYPOINT = _REPO_ROOT / "docker" / "entrypoint.sh"
@@ -56,31 +58,12 @@ _DOCKERFILE = _REPO_ROOT / "docker" / "Dockerfile"
 _STUB_ID = "#!/bin/sh\necho 1000\n"  # non-root uid: skips the chown/gosu branch
 
 
-class _FakeDownloadResponse:
-    """Empty, non-HTML GeoIP download response usable as a context manager."""
-
-    url = geoip.CITY_URL
-
-    def __init__(self):
-        self.headers = {"Content-Type": "application/octet-stream"}
-
-    def read(self, _size):
-        return b""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        return False
-
-
 class AbuseHardeningTest(unittest.TestCase):
     def test_smtp_setup_failure_is_logged_once(self):
         server = MagicMock()
         server.starttls.side_effect = smtplib.SMTPException("TLS failed")
         with (
-            patch.object(abuse.smtplib, "SMTP", return_value=server),
-            patch.object(abuse, "SMTP_USE_TLS", True),
+            patch.object(smtplib, "SMTP", return_value=server),
             patch.object(abuse, "SMTP_USERNAME", ""),
             patch.object(abuse, "SMTP_PASSWORD", ""),
             patch.object(abuse, "print_mail_error") as mail_error,
@@ -108,9 +91,9 @@ class AbuseHardeningTest(unittest.TestCase):
         server = MagicMock()
         server.sendmail.configure_mock(**sendmail_kwargs)
         with (
-            patch.object(abuse, "smtp_connection") as conn,
+            patch("gillbates_smtp_client.transport.smtp_connection") as conn,
             patch.object(abuse, "print_mail_error"),
-            patch.object(abuse.time, "sleep"),
+            patch("time.sleep"),
         ):
             conn.return_value.__enter__.return_value = server
             result = abuse.send_abuse_mail("a@example.com", "s", "b", max_retries=3, retry_delay=0)
@@ -131,16 +114,20 @@ class AbuseHardeningTest(unittest.TestCase):
         self.assertNotIsInstance(err, abuse.UncertainSendError)
 
     def test_partially_refused_primary_recipients_count_as_delivered(self):
-        refused = {"b@example.com": (550, b"no")}
-        with patch.object(abuse, "smtp_connection") as conn:
+        (ok, err), _server = self._send_with_sendmail(return_value={"b@example.com": (550, b"no")})
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        refused = {"a@example.com": (550, b"no"), "b@example.com": (550, b"no")}
+        with (
+            patch("gillbates_smtp_client.transport.smtp_connection") as conn,
+            patch.object(abuse, "print_mail_error"),
+            patch("time.sleep"),
+        ):
             server = MagicMock()
-            server.sendmail.return_value = refused
+            server.sendmail.side_effect = smtplib.SMTPRecipientsRefused(refused)
             conn.return_value.__enter__.return_value = server
-            msg = abuse._create_mime_message(["a@example.com", "b@example.com"], "s", "b")
-            abuse._send_smtp_message(msg, ["a@example.com", "b@example.com"], ["a@example.com", "b@example.com"])
-            server.sendmail.return_value = {"a@example.com": (550, b"no"), "b@example.com": (550, b"no")}
-            with self.assertRaises(smtplib.SMTPRecipientsRefused):
-                abuse._send_smtp_message(msg, ["a@example.com", "b@example.com"], ["a@example.com", "b@example.com"])
+            ok, _err = abuse.send_abuse_mail("a@example.com, b@example.com", "s", "b", max_retries=1)
+        self.assertFalse(ok)
 
     def test_xarf_attachment_failure_is_logged_once(self):
         with (
@@ -189,13 +176,6 @@ class AbuseHardeningTest(unittest.TestCase):
     def test_mail_without_xarf_report_is_plain_text(self):
         msg = abuse._create_mime_message(["a@example.com"], "s", "body")
         self.assertEqual(msg.get_content_type(), "text/plain")
-
-    def test_normalize_recipients_validates_list_entries(self):
-        recipients = abuse._normalize_recipients(
-            ["valid@example.com", "bad\r\nbcc:evil@example.com", "two@example.net"]
-        )
-
-        self.assertEqual(recipients, ["valid@example.com", "two@example.net"])
 
 
 class AbusixHardeningTest(unittest.TestCase):
@@ -575,74 +555,43 @@ class DatabaseHardeningTest(unittest.TestCase):
 
 
 class CrowdsecHardeningTest(unittest.TestCase):
-    def test_lapi_base_url_appends_v1_once(self):
-        with patch.object(crowdsec, "CROWDSEC_LAPI_URL", "http://lapi:8080"):
-            self.assertEqual(crowdsec._get_lapi_base_url(), "http://lapi:8080/v1")
-
-        with patch.object(crowdsec, "CROWDSEC_LAPI_URL", "http://lapi:8080/v1"):
-            self.assertEqual(crowdsec._get_lapi_base_url(), "http://lapi:8080/v1")
-
-    def test_lapi_credentials_fall_back_to_local_credentials_file(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            credentials_path = Path(tmpdir) / "local_api_credentials.yaml"
-            credentials_path.write_text(
-                "url: http://lapi.internal:8080\nlogin: watcher\npassword: secret\n",
-                encoding="utf-8",
-            )
-
-            with (
-                patch.object(crowdsec, "CROWDSEC_LAPI_URL", ""),
-                patch.object(crowdsec, "CROWDSEC_LAPI_MACHINE_ID", ""),
-                patch.object(crowdsec, "CROWDSEC_LAPI_PASSWORD", ""),
-                patch.object(
-                    crowdsec,
-                    "CROWDSEC_LAPI_CREDENTIALS_PATH",
-                    str(credentials_path),
-                ),
-            ):
-                resolved = crowdsec._resolve_lapi_credentials()
-
-        self.assertEqual(
-            resolved,
-            {
-                "url": "http://lapi.internal:8080",
-                "machine_id": "watcher",
-                "password": "secret",
-            },
-        )
-
-    def test_get_lapi_token_missing_password_includes_credentials_hint(self):
+    def test_get_node_ip_prefers_the_detected_public_address(self):
+        found = MagicMock(ipv4=MagicMock(address=None), ipv6=MagicMock(address="2001:4860:4860::8888"))
+        detector = MagicMock()
+        detector.return_value.detect_all.return_value = found
         with (
-            patch.object(crowdsec, "CROWDSEC_LAPI_MACHINE_ID", "watcher"),
-            patch.object(crowdsec, "CROWDSEC_LAPI_PASSWORD", ""),
-            patch.object(crowdsec, "CROWDSEC_LAPI_CREDENTIALS_PATH", "/no/such/file"),
-            self.assertRaises(crowdsec.CrowdSecFetchError) as ctx,
+            patch.object(crowdsec, "PublicIPDetector", detector),
+            patch.object(crowdsec, "local_address", side_effect=AssertionError("must not run")),
         ):
-            crowdsec._get_lapi_token(object())
+            self.assertEqual(crowdsec.get_node_ip(), "2001:4860:4860::8888")
 
-        self.assertIn("missing or incomplete", str(ctx.exception))
-        self.assertIsNotNone(ctx.exception.hint)
-        self.assertIn("docker exec -it <your crowdsec container name>", ctx.exception.hint)
-        self.assertIn("/etc/crowdsec/local_api_credentials.yaml", ctx.exception.hint)
-
-    def test_get_lapi_token_http_403_includes_credentials_hint(self):
-        request = httpx.Request("POST", "http://lapi:8080/v1/watchers/login")
-        response = httpx.Response(403, request=request)
-
-        class FakeClient:
-            def request(self, *_args, **_kwargs):
-                return response
-
+    def test_get_node_ip_falls_back_to_the_local_source_address(self):
+        found = MagicMock(ipv4=MagicMock(address=None), ipv6=MagicMock(address=None))
+        detector = MagicMock()
+        detector.return_value.detect_all.return_value = found
         with (
-            patch.object(crowdsec, "CROWDSEC_LAPI_MACHINE_ID", "watcher"),
-            patch.object(crowdsec, "CROWDSEC_LAPI_PASSWORD", "wrong-secret"),
-            self.assertRaises(crowdsec.CrowdSecFetchError) as ctx,
+            patch.object(crowdsec, "PublicIPDetector", detector),
+            patch.object(crowdsec, "local_address", side_effect=[OSError("no v4"), "fd00::5"]),
         ):
-            crowdsec._get_lapi_token(FakeClient())
+            self.assertEqual(crowdsec.get_node_ip(), "fd00::5")
+        detector.return_value.detect_all.assert_called_once()
 
-        self.assertIn("HTTP 403", str(ctx.exception))
-        self.assertIsNotNone(ctx.exception.hint)
-        self.assertIn("CROWDSEC_LAPI_PASSWORD", ctx.exception.hint)
+    def test_get_node_ip_is_unknown_without_any_address(self):
+        found = MagicMock(ipv4=MagicMock(address=None), ipv6=MagicMock(address=None))
+        with (
+            patch.object(
+                crowdsec, "PublicIPDetector", return_value=MagicMock(detect_all=MagicMock(return_value=found))
+            ),
+            patch.object(crowdsec, "local_address", side_effect=OSError("no route")),
+        ):
+            self.assertEqual(crowdsec.get_node_ip(), "unknown")
+
+    def test_redaction_covers_uri_userinfo(self):
+        redacted = reportbody._redact_context_value("http_referer", "https://alice:s3cr3t@example.com/reset?token=xyz")
+        self.assertNotIn("s3cr3t", redacted)
+        self.assertNotIn("alice", redacted)
+        self.assertNotIn("xyz", redacted)
+        self.assertIn("example.com/reset", redacted)
 
     def test_extract_context_from_alert_merges_meta_and_extra(self):
         alert = {
@@ -807,57 +756,134 @@ class CrowdsecMalformedAlertTest(unittest.TestCase):
         self.assertEqual([d["alert_id"] for d in decisions], [2])
 
 
-class CrowdsecAlertFetchLimitTest(unittest.TestCase):
-    def _run(self, sizes, no_warning=True):
-        """Run the fetch with one mocked LAPI page per entry of `sizes`."""
-        pages = [[{"id": i} for i in range(n)] for n in sizes]
-        responses = []
-        for page in pages:
-            response = MagicMock()
-            response.json.return_value = page
-            responses.append(response)
+class CrowdsecLapiBindingTest(unittest.TestCase):
+    """The reporter-side wiring around gillbates-crowdsec-lapi-client; transport behavior lives in the package suite."""
+
+    @staticmethod
+    def _client(handler):
+        credentials = LapiCredentials("http://lapi.test", "m", "p")
+        return crowdsec.LapiClient(
+            credentials,
+            auth_hint=crowdsec._format_lapi_auth_hint(),
+            transport=httpx2.MockTransport(handler),
+            sleep=lambda _s: None,
+        )
+
+    def test_credentials_fall_back_to_local_credentials_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "local_api_credentials.yaml"
+            path.write_text("url: http://lapi.internal:8080\nlogin: watcher\npassword: secret\n", encoding="utf-8")
+            with (
+                patch.object(crowdsec, "CROWDSEC_LAPI_URL", ""),
+                patch.object(crowdsec, "CROWDSEC_LAPI_MACHINE_ID", ""),
+                patch.object(crowdsec, "CROWDSEC_LAPI_PASSWORD", ""),
+                patch.object(crowdsec, "CROWDSEC_LAPI_CREDENTIALS_PATH", str(path)),
+                crowdsec._build_lapi_client() as client,
+            ):
+                self.assertEqual(str(client._client.base_url).rstrip("/"), "http://lapi.internal:8080/v1")
+
+    def test_missing_password_includes_credentials_hint(self):
         with (
-            patch.object(crowdsec, "_build_lapi_client", return_value=MagicMock()),
-            patch.object(crowdsec, "_get_lapi_token", return_value="t"),
-            patch.object(crowdsec, "CROWDSEC_FETCH_ALERT_DETAILS", False),
-            patch.object(crowdsec, "DEFAULT_ALERT_FETCH_LIMIT", 3),
-            patch.object(crowdsec, "MAX_ALERT_FETCH_LIMIT", 30),
-            patch.object(crowdsec, "_request_with_retry", side_effect=responses) as request,
-            self.assertNoLogs(crowdsec.logger, level="WARNING") if no_warning else contextlib.nullcontext(),
+            patch.object(crowdsec, "CROWDSEC_LAPI_URL", ""),
+            patch.object(crowdsec, "CROWDSEC_LAPI_MACHINE_ID", "watcher"),
+            patch.object(crowdsec, "CROWDSEC_LAPI_PASSWORD", ""),
+            patch.object(crowdsec, "CROWDSEC_LAPI_CREDENTIALS_PATH", "/no/such/file"),
+            self.assertRaises(crowdsec.CrowdSecFetchError) as ctx,
+            crowdsec._build_lapi_client() as client,
+        ):
+            client.login()
+        self.assertIn("missing or incomplete", str(ctx.exception))
+        self.assertIn("docker exec -it <your crowdsec container name>", ctx.exception.hint)
+        self.assertIn("/etc/crowdsec/local_api_credentials.yaml", ctx.exception.hint)
+
+    def test_rejected_login_includes_credentials_hint(self):
+        with self.assertRaises(crowdsec.CrowdSecFetchError) as ctx, self._client(lambda _r: httpx2.Response(403)) as c:
+            c.login()
+        self.assertIn("HTTP 403", str(ctx.exception))
+        self.assertIn("CROWDSEC_LAPI_PASSWORD", ctx.exception.hint)
+
+    def test_health_check_reports_the_cause_and_returns_false(self):
+        for error in (crowdsec.CrowdSecFetchError("down"), RuntimeError("bug")):
+            client = MagicMock()
+            client.__enter__.return_value.login.side_effect = error
+            with (
+                self.subTest(error=error),
+                patch.object(crowdsec, "_build_lapi_client", return_value=client),
+                self.assertLogs(crowdsec.logger, level="WARNING"),
+            ):
+                self.assertFalse(crowdsec.check_lapi_health())
+
+    def test_health_check_is_false_for_unusable_configuration(self):
+        with (
+            patch.object(crowdsec, "CROWDSEC_LAPI_URL", "   "),
+            patch.object(crowdsec, "CROWDSEC_LAPI_MACHINE_ID", "m"),
+            patch.object(crowdsec, "CROWDSEC_LAPI_PASSWORD", "p"),
+            self.assertLogs(crowdsec.logger, level="WARNING"),
+        ):
+            self.assertFalse(crowdsec.check_lapi_health())
+
+    def test_health_check_is_true_after_login(self):
+        client = MagicMock()
+        with patch.object(crowdsec, "_build_lapi_client", return_value=client):
+            self.assertTrue(crowdsec.check_lapi_health())
+        client.__enter__.return_value.login.assert_called_once_with()
+
+    RTT = 1.0
+
+    def _fetch(self, client):
+        with (
+            patch.object(crowdsec, "_build_lapi_client", return_value=client) as build,
+            patch.object(crowdsec, "_measure_lapi_rtt", return_value=self.RTT),
         ):
             alerts = crowdsec._fetch_lapi_alerts()
-        return alerts, [call.kwargs["params"]["limit"] for call in request.call_args_list]
+        self.build = build
+        return alerts
 
-    def test_unsaturated_response_is_a_single_request(self):
-        alerts, limits = self._run([2])
-        self.assertEqual((len(alerts), limits), (2, ["3"]))
-
-    def test_saturated_response_raises_limit_until_complete(self):
-        alerts, limits = self._run([3, 29])
-        self.assertEqual((len(alerts), limits), (29, ["3", "30"]))
-
-    def test_hard_cap_stops_escalation_and_warns(self):
+    def test_incomplete_fetch_warns_and_continues_with_the_partial_alerts(self):
+        partial = [{"id": 1}, {"id": 2}]
+        client = MagicMock()
+        api = client.__enter__.return_value
+        api.fetch_alerts.side_effect = crowdsec.CrowdSecIncompleteFetchError("ceiling reached", partial)
+        api.fetch_alert_details.return_value = EnrichedAlerts(alerts=partial, fetched=2, failed=0, skipped=0)
         with self.assertLogs(crowdsec.logger, level="WARNING") as logs:
-            alerts, limits = self._run([3, 30], no_warning=False)
-        self.assertEqual((len(alerts), limits), (30, ["3", "30"]))
-        self.assertTrue(any("maximum fetch limit" in line for line in logs.output))
+            alerts = self._fetch(client)
+        self.assertEqual(alerts, partial)
+        self.assertTrue(any("ceiling reached" in line for line in logs.output))
+
+    def test_details_are_fetched_within_the_derived_limit_and_timeout(self):
+        detailed = [{"id": 1, "events": [{}]}]
+        client = MagicMock()
+        api = client.__enter__.return_value
+        api.fetch_alerts.return_value = [{"id": 1}]
+        api.fetch_alert_details.return_value = EnrichedAlerts(alerts=detailed, fetched=1, failed=0, skipped=0)
+        self.assertEqual(self._fetch(client), detailed)
+        limit = detail_limit(crowdsec.RUN_INTERVAL_SECONDS, self.RTT)
+        api.fetch_alert_details.assert_called_once_with([{"id": 1}], limit=limit)
+        self.build.assert_called_once_with(lapi_timeout(self.RTT))
+
+    def test_missing_details_warn_but_keep_the_summary_alerts(self):
+        summary = [{"id": 1}, {"id": 2}]
+        client = MagicMock()
+        api = client.__enter__.return_value
+        api.fetch_alerts.return_value = summary
+        api.fetch_alert_details.return_value = EnrichedAlerts(alerts=summary, fetched=1, failed=1, skipped=1)
+        with self.assertLogs(crowdsec.logger, level="WARNING"):
+            self.assertEqual(self._fetch(client), summary)
+
+    def test_alert_fetch_through_the_wire_enriches_event_less_alerts(self):
+        def handler(request):
+            path = request.url.path
+            if path.endswith("/watchers/login"):
+                return httpx2.Response(200, json={"token": "t"})
+            if path.endswith("/alerts"):
+                return httpx2.Response(200, json=[{"id": 5, "events_count": 1}])
+            return httpx2.Response(200, json={"id": 5, "events_count": 1, "events": [{"meta": []}]})
+
+        alerts = self._fetch(self._client(handler))
+        self.assertEqual(alerts[0]["events"], [{"meta": []}])
 
 
 class DnsUtilsHardeningTest(unittest.TestCase):
-    def test_invalid_geoip_stamp_is_reported_before_refresh(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            (Path(tmp_dir) / geoip._STAMP_FILE).write_text("invalid", encoding="utf-8")
-            with (
-                patch.object(geoip, "_geoip_dir", return_value=Path(tmp_dir)),
-                patch.object(geoip, "_verify", return_value=True),
-                patch.object(geoip, "_download", return_value=False),
-                self.assertLogs(geoip._log, level="DEBUG") as logs,
-            ):
-                result = geoip.ensure_geoip_databases()
-
-        self.assertEqual(result, {"city": True, "asn": True})
-        self.assertTrue(any("check stamp could not be read" in line for line in logs.output))
-
     def test_get_effective_nameservers_uses_system_resolver_only(self):
         with patch.object(dns_utils, "_system_nameservers", return_value=["10.30.0.2"]):
             nameservers = dns_utils.get_effective_nameservers()
@@ -881,78 +907,6 @@ class DnsUtilsHardeningTest(unittest.TestCase):
 
         self.assertEqual(resolved, ["93.184.216.34", "93.184.216.34"])
         self.assertEqual(fake_resolver.nameservers, ["1.1.1.1"])
-
-    def test_geoip_download_uses_selected_nameservers_for_http_request(self):
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            patch.object(
-                geoip,
-                "_geoip_dir",
-                return_value=Path(tmpdir),
-            ),
-            patch.object(
-                geoip,
-                "get_effective_nameservers",
-                return_value=["10.30.0.2"],
-            ),
-            patch.object(
-                geoip,
-                "_open_resolved_url",
-                return_value=_FakeDownloadResponse(),
-            ) as mock_open_resolved_url,
-            patch.object(geoip, "_verify", return_value=True),
-        ):
-            updated = geoip._download(geoip._SPECS["city"], force=True)
-
-        self.assertTrue(updated)
-        mock_open_resolved_url.assert_called_once()
-        self.assertEqual(
-            mock_open_resolved_url.call_args.kwargs["nameservers"],
-            ["10.30.0.2"],
-        )
-
-    def test_lookup_asn_providers_reads_local_mmdb_records(self):
-        class FakeReader:
-            def __iter__(self):
-                yield (
-                    "1.0.0.0/24",
-                    {
-                        "autonomous_system_number": 8881,
-                        "autonomous_system_organization": "1&1 Versatel GmbH",
-                    },
-                )
-                yield (
-                    "2.0.0.0/24",
-                    {
-                        "autonomous_system_number": 3209,
-                        "autonomous_system_organization": "Vodafone GmbH",
-                    },
-                )
-                yield (
-                    "3.0.0.0/24",
-                    {
-                        "autonomous_system_number": 51167,
-                        "autonomous_system_organization": "Contabo GmbH",
-                    },
-                )
-
-            def close(self):
-                return None
-
-        geoip._cached_asn_providers.cache_clear()
-        self.addCleanup(geoip._cached_asn_providers.cache_clear)  # do not leak the fake records
-        with (
-            patch.object(geoip, "_HAS_MAXMINDDB", True),
-            patch.object(geoip, "_geoip_dir", return_value=Path("/tmp")),
-            patch.object(geoip.maxminddb, "open_database", return_value=FakeReader()),
-            patch.object(Path, "exists", return_value=True),
-        ):
-            providers = geoip.lookup_asn_providers(frozenset({"8881", "51167"}))
-
-        self.assertEqual(
-            providers,
-            {"8881": "1&1 Versatel GmbH", "51167": "Contabo GmbH"},
-        )
 
 
 def _import_config_with_env(name: str, value: str) -> subprocess.CompletedProcess:
@@ -980,6 +934,116 @@ class ConfigWhitelistTest(unittest.TestCase):
 
     def test_valid_whitelist_is_accepted(self):
         self.assertEqual(self._import_config("AS8881, 51167,").returncode, 0)
+
+
+class ConfigWhitelistedNetworksTest(unittest.TestCase):
+    def _import_config(self, value: str) -> subprocess.CompletedProcess:
+        return _import_config_with_env("WHITELISTED_NETWORKS", value)
+
+    def test_invalid_network_entry_stops_startup(self):
+        result = self._import_config("203.0.113.0/24, not-a-network")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not-a-network", result.stderr)
+
+    def test_ip_and_cidr_entries_are_accepted(self):
+        self.assertEqual(self._import_config("203.0.113.7, 2001:db8:1:2::/64,").returncode, 0)
+
+
+class ConfigAutowhitelistTest(unittest.TestCase):
+    """AUTOWHITELIST is on by default and parsed like the other boolean settings."""
+
+    def _value(self, value: str | None) -> str:
+        env = {k: v for k, v in os.environ.items() if k != "AUTOWHITELIST"}
+        env["SETTINGS_PATH"] = os.devnull
+        if value is not None:
+            env["AUTOWHITELIST"] = value
+        result = subprocess.run(
+            [sys.executable, "-c", "from app import config; print(config.AUTOWHITELIST)"],
+            check=False,
+            cwd=_REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip().splitlines()[-1]
+
+    def test_default_is_enabled(self):
+        self.assertEqual(self._value(None), "True")
+
+    def test_switch_off_and_on(self):
+        for raw, expected in (("false", "False"), ("0", "False"), ("true", "True"), ("YES", "True")):
+            with self.subTest(raw=raw):
+                self.assertEqual(self._value(raw), expected)
+
+
+class ConfigDerivedSettingsTest(unittest.TestCase):
+    """Former tuning variables are ignored with one warning; backend endpoints come from the URL."""
+
+    def _config(self, expr: str, **env: str) -> subprocess.CompletedProcess:
+        base = {k: v for k, v in os.environ.items() if not k.startswith(("INFLUXDB_", "QUESTDB_"))}
+        return subprocess.run(
+            [sys.executable, "-c", f"from app import config; print({expr})"],
+            check=False,
+            cwd=_REPO_ROOT,
+            env={**base, "SETTINGS_PATH": os.devnull, **env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_leftover_tuning_variables_are_reported_once_each(self):
+        names = ("CROWDSEC_LAPI_TIMEOUT", "SLEEP_BETWEEN_MAILS", "MAIL_CHUNK_SIZE", "PENDING_REAP_MINUTES")
+        result = self._config("1", **dict.fromkeys(names, "5"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(result.stderr.count(f"{name} is ignored"), 1)
+
+    def test_config_error_cannot_forge_a_second_log_line(self):
+        result = self._config("config._fail_clean('bad\\n2026-01-01 | INFO | fake | forged')")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(result.stderr.splitlines()), 1)
+
+    def test_unset_tuning_variables_stay_silent(self):
+        self.assertEqual(self._config("1").stderr, "")
+
+    def test_questdb_url_carries_scheme_and_port(self):
+        for raw, expected in (
+            ("https://qdb.example.net:9443/ignored", "('qdb.example.net', 9443, True)"),
+            ("http://qdb.example.net", "('qdb.example.net', 9000, False)"),
+            ("https://qdb.example.net", "('qdb.example.net', 443, True)"),
+            ("qdb.example.net", "('qdb.example.net', 9000, False)"),
+        ):
+            with self.subTest(raw=raw):
+                result = self._config(
+                    "(config.QUESTDB_URL, config.QUESTDB_PORT, config.QUESTDB_USE_HTTPS)", QUESTDB_URL=raw
+                )
+                self.assertEqual(result.stdout.strip(), expected, result.stderr)
+
+    def test_influxdb_defaults_to_https_and_a_legacy_port_only_fills_a_gap(self):
+        expr = "(config.INFLUXDB_URL, config.INFLUXDB_PORT, config.INFLUXDB_USE_HTTPS)"
+        self.assertEqual(
+            self._config(expr, INFLUXDB_URL="flux.example.net").stdout.strip(), "('flux.example.net', 443, True)"
+        )
+        legacy = self._config(expr, INFLUXDB_URL="flux.example.net", INFLUXDB_PORT="8086", INFLUXDB_USE_HTTPS="false")
+        self.assertEqual(legacy.stdout.strip(), "('flux.example.net', 8086, False)")
+        self.assertIn("INFLUXDB_PORT and INFLUXDB_USE_HTTPS are deprecated", legacy.stderr)
+        urled = self._config(expr, INFLUXDB_URL="https://flux.example.net:8443", INFLUXDB_PORT="8086")
+        self.assertEqual(urled.stdout.strip(), "('flux.example.net', 8443, True)")
+
+    def test_unsupported_scheme_stops_startup(self):
+        result = self._config("1", QUESTDB_URL="ftp://qdb.example.net")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("QUESTDB_URL", result.stderr)
+
+    def test_retention_follows_the_questdb_ttl_unless_set(self):
+        expr = "config.DB_RETENTION_DAYS"
+        questdb = {"METRICS_BACKEND": "questdb", "QUESTDB_TTL": "90d"}
+        self.assertEqual(self._config(expr, **questdb).stdout.strip(), "90")
+        self.assertEqual(self._config(expr, DB_RETENTION_DAYS="0", **questdb).stdout.strip(), "0")
+        self.assertEqual(self._config(expr).stdout.strip(), "365")
 
 
 class ConfigSmtpSenderTest(unittest.TestCase):
@@ -1041,6 +1105,10 @@ class ConfigEnvLoaderTest(unittest.TestCase):
         values = self._load('SMTP_PASSWORD="s3cr3t # not a comment"\n', "SMTP_PASSWORD")
         self.assertEqual(values, {"SMTP_PASSWORD": "s3cr3t # not a comment"})
 
+    def test_quoted_value_with_trailing_comment_loses_quotes_and_comment(self):
+        values = self._load("A=\"x # y\" # note\nB='z'  # note\n", "A", "B")
+        self.assertEqual(values, {"A": "x # y", "B": "z"})
+
     def test_override_false_keeps_existing_environment_variable(self):
         values = self._load("FOO=from_file\n", "FOO", preset={"FOO": "from_env"}, override=False)
         self.assertEqual(values, {"FOO": "from_env"})
@@ -1099,7 +1167,12 @@ class LoggerHardeningTest(unittest.TestCase):
     def _capture(self, call):
         """Run ``call`` and return (stdout_text, stderr_text) with colours on."""
         out, err = _TtyStream(), _TtyStream()
-        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+        with (
+            patch.dict(os.environ, {"TERM": "xterm"}, clear=False),
+            patch.dict(os.environ, {"NO_COLOR": "", "FORCE_COLOR": ""}, clear=False),
+            patch.object(sys, "stdout", out),
+            patch.object(sys, "stderr", err),
+        ):
             call()
         return out.getvalue(), err.getvalue()
 
@@ -1175,6 +1248,11 @@ class LoggerHardeningTest(unittest.TestCase):
         self.assertIn("Invalid recipient address", err)
         self.assertNotIn("Alert", err)
 
+    def test_print_mail_error_without_recipient_logs_instead_of_crashing(self):
+        # The shared SMTP client's default sink has no recipient (connection-level errors).
+        _, err = self._capture(lambda: abuse._log_sink().error("boom"))
+        self.assertIn("boom", err)
+
     def test_format_recipients_display_truncates(self):
         self.assertEqual(logger.format_recipients_display([]), "no recipients")
         self.assertEqual(logger.format_recipients_display(["a@example.com"]), "a@example.com")
@@ -1225,89 +1303,15 @@ class ReviewFindingsTest(unittest.TestCase):
             "203.0.113.5",
         )
 
-    def test_lapi_credentials_file_url_is_used_when_env_is_unset(self):
-        with patch.object(
-            crowdsec,
-            "_read_lapi_credentials_file",
-            return_value={"url": "http://lapi.internal:8080", "login": "m", "password": "p"},
-        ):
-            with patch.object(crowdsec, "CROWDSEC_LAPI_URL", ""):
-                resolved = crowdsec._resolve_lapi_credentials()
-            self.assertEqual(resolved["url"], "http://lapi.internal:8080")
-
-            with patch.object(crowdsec, "CROWDSEC_LAPI_URL", "http://env:9000"):
-                resolved = crowdsec._resolve_lapi_credentials()
-            self.assertEqual(resolved["url"], "http://env:9000")
-
-    def test_lapi_rejects_non_object_auth_payload(self):
-        response = MagicMock()
-        response.json.return_value = ["unexpected"]
-        client = MagicMock()
-        with (
-            patch.object(crowdsec, "_request_with_retry", return_value=response),
-            patch.object(
-                crowdsec,
-                "_resolve_lapi_credentials",
-                return_value={"url": "http://x", "machine_id": "m", "password": "p"},
-            ),
-            self.assertRaises(crowdsec.CrowdSecFetchError),
-        ):
-            crowdsec._get_lapi_token(client)
-
-    def test_request_with_retry_retries_transient_then_succeeds(self):
-        ok = MagicMock()
-        ok.raise_for_status.return_value = None
-        client = MagicMock()
-        client.request.side_effect = [httpx.ConnectError("boom"), ok]
-
-        with patch.object(crowdsec.time, "sleep") as sleep:
-            result = crowdsec._request_with_retry(client, "GET", "/alerts")
-
-        self.assertIs(result, ok)
-        self.assertEqual(client.request.call_count, 2)
-        sleep.assert_called_once()
-
-    def test_request_with_retry_does_not_retry_client_errors(self):
-        failing = MagicMock()
-        failing.raise_for_status.side_effect = httpx.HTTPStatusError(
-            "unauthorized", request=MagicMock(), response=MagicMock(status_code=401)
-        )
-        client = MagicMock()
-        client.request.return_value = failing
-
-        with (
-            patch.object(crowdsec.time, "sleep") as sleep,
-            self.assertRaises(httpx.HTTPStatusError),
-        ):
-            crowdsec._request_with_retry(client, "GET", "/alerts")
-
-        self.assertEqual(client.request.call_count, 1)
-        sleep.assert_not_called()
-
-    def test_smtp_connection_rejects_half_configured_credentials(self):
+    def test_send_rejects_half_configured_credentials(self):
         with (
             patch.object(abuse, "SMTP_USERNAME", "user"),
             patch.object(abuse, "SMTP_PASSWORD", ""),
-            self.assertRaises(RuntimeError) as ctx,
-            abuse.smtp_connection(),
+            patch.object(abuse, "print_mail_error"),
         ):
-            pass
-        self.assertIn("both be set", str(ctx.exception))
-
-    def test_smtp_connection_does_not_relabel_send_errors(self):
-        server = MagicMock()
-        with (
-            patch.object(abuse.smtplib, "SMTP", return_value=server),
-            patch.object(abuse, "SMTP_USE_TLS", False),
-            patch.object(abuse, "SMTP_USERNAME", ""),
-            patch.object(abuse, "SMTP_PASSWORD", ""),
-            patch.object(abuse, "print_mail_error") as mail_error,
-            contextlib.suppress(smtplib.SMTPRecipientsRefused),
-            abuse.smtp_connection(),
-        ):
-            raise smtplib.SMTPRecipientsRefused({"a@example.com": (550, b"no")})
-
-        mail_error.assert_not_called()
+            ok, err = abuse.send_abuse_mail("a@example.com", "s", "b", max_retries=1)
+        self.assertFalse(ok)
+        self.assertIn("both be set", str(err))
 
     def test_query_abuse_contact_dns_rejects_unusable_txt_record(self):
         rdata = MagicMock()
@@ -1365,7 +1369,7 @@ class ReviewFindingsTest(unittest.TestCase):
         self.assertEqual(crowdsec_main.get_alert_confidence({}), 1.0)
 
     def test_app_log_formatter_keeps_exception_traceback(self):
-        formatter = logger._AppLogFormatter()
+        formatter = logger.LOG.formatter()
         try:
             raise ValueError("boom")
         except ValueError:
@@ -1410,46 +1414,21 @@ class ReviewFindingsTest(unittest.TestCase):
             [{"decisions": ["junk"], "value": "1.2.3.4"}],
         )
 
-    def test_geoip_download_retries_transient_then_gives_up(self):
+    def test_geoip_adapter_binds_app_settings_and_delegates(self):
+        cfg = geoip._geo.config
+        self.assertEqual(cfg.directory, config.GEOIP_DIR)
+        self.assertEqual(cfg.user_agent, "crowdsec-abuse-reporter/1.0")
         with (
-            patch.object(
-                geoip,
-                "_download_once",
-                side_effect=geoip._TransientDownloadError("dns"),
-            ) as once,
-            patch.object(geoip.time, "sleep") as sleep,
+            patch.object(geoip._geo, "ensure", return_value={"city": True, "asn": True}) as ensure,
+            patch.object(geoip._geo, "lookup", return_value={"asn": 1}) as lookup,
+            patch.object(geoip._geo, "lookup_asn_providers", return_value={"1": "X"}) as providers,
         ):
-            self.assertFalse(geoip._download(geoip._SPECS["asn"]))
-
-        self.assertEqual(once.call_count, geoip._DOWNLOAD_MAX_ATTEMPTS)
-        self.assertEqual(sleep.call_count, geoip._DOWNLOAD_MAX_ATTEMPTS - 1)
-
-    def test_geoip_download_does_not_retry_deterministic_failures(self):
-        with (
-            patch.object(geoip, "_download_once", return_value=False) as once,
-            patch.object(geoip.time, "sleep") as sleep,
-        ):
-            self.assertFalse(geoip._download(geoip._SPECS["asn"]))
-
-        self.assertEqual(once.call_count, 1)
-        sleep.assert_not_called()
-
-    def test_geoip_download_still_checks_remote_for_existing_db(self):
-        # The conditional request must stay reachable for an existing DB,
-        # otherwise it freezes at its first downloaded version forever.
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            patch.object(geoip, "_geoip_dir", return_value=Path(tmpdir)),
-            patch.object(geoip, "get_effective_nameservers", return_value=["10.30.0.2"]),
-            patch.object(geoip, "_if_modified_since", return_value="Wed, 01 Jan 2025 00:00:00 GMT"),
-            patch.object(geoip, "_verify", return_value=True),
-            patch.object(geoip, "_open_resolved_url", return_value=_FakeDownloadResponse()) as opened,
-        ):
-            (Path(tmpdir) / geoip._SPECS["city"].filename).write_bytes(b"existing")
-            geoip._download_once(geoip._SPECS["city"])
-
-        opened.assert_called_once()
-        self.assertEqual(opened.call_args.kwargs["headers"]["If-Modified-Since"], "Wed, 01 Jan 2025 00:00:00 GMT")
+            self.assertEqual(geoip.ensure_geoip_databases(force=True), {"city": True, "asn": True})
+            self.assertEqual(geoip.lookup("8.8.8.8"), {"asn": 1})
+            self.assertEqual(geoip.lookup_asn_providers({"1"}), {"1": "X"})
+        ensure.assert_called_once_with(force=True)
+        lookup.assert_called_once_with("8.8.8.8")
+        providers.assert_called_once_with({"1"})
 
     def test_entrypoint_hardcodes_data_dir(self):
         content = _ENTRYPOINT.read_text(encoding="utf-8")
@@ -1899,22 +1878,18 @@ class EntrypointHardeningTest(_EntrypointSandbox, unittest.TestCase):
         bounds = {
             "RUN_EVERY_HOUR": 8760,
             "RUN_INTERVAL": seconds,
-            "API_HEARTBEAT_INTERVAL": seconds,
-            "METRICS_INTERVAL": seconds,
-            "METRICS_HEARTBEAT_MAX_AGE_SECONDS": seconds,
         }
         for name, maximum in bounds.items():
-            base = {"METRICS_BACKEND": "influxdb2"} if name.startswith("METRICS_") else {}
             for value in ("9" * 20, str(maximum + 1)):
                 with self.subTest(name=name, value=value):
-                    result = self._run_entrypoint({**base, name: value})
+                    result = self._run_entrypoint({name: value})
                     self.assertEqual(result.returncode, 1)
                     self.assertTrue(
                         result.stderr.strip().endswith(f"| ERROR    | entrypoint | {name} must be at most {maximum}.")
                     )
                     self.assertNotIn("STUB_PYTHON:", result.stdout)
             with self.subTest(name=name, value="maximum"):
-                result = self._run_entrypoint({**base, name: str(maximum)})
+                result = self._run_entrypoint({name: str(maximum)})
                 self.assertNotIn("must be at most", result.stderr)
                 self.assertIn("STUB_PYTHON:", result.stdout)
 
@@ -2012,8 +1987,10 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
         root = Path(self._tmp.name)
         self.stub = root / "stub"
         self.stub.mkdir()
+        # The fixed 300 s and 60 s helper loop sleeps return after one second.
+        fast_sleep = f'#!/bin/sh\ncase "$1" in 300|60) set -- 1 ;; esac\nexec {shutil.which("sleep")} "$@"\n'
         self.script, self.data, self.run_dir, self.bin = self._sandbox_entrypoint(
-            root, {"python": _STUB_PYTHON, "id": _STUB_ID}
+            root, {"python": _STUB_PYTHON, "id": _STUB_ID, "sleep": fast_sleep}
         )
         self.procs = []
         self.addCleanup(self._reap)
@@ -2034,7 +2011,6 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
             "SMTP_SERVER": "smtp.example.net",
             "RUN_ONCE": "false",
             "RUN_INTERVAL": "30",
-            "API_HEARTBEAT_INTERVAL": "1",
             "METRICS_BACKEND": "none",
             **env,
         }
@@ -2089,21 +2065,33 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
         limits = [int(value) for value in path.read_text().split()]
         return proc, limits
 
-    def test_health_limits_follow_intervals_and_explicit_values_win(self):
-        # 12 h interval: main limit = interval + jitter cap (300) + 7200 reserve.
-        proc, limits = self._health_limits(RUN_EVERY_HOUR="12", API_HEARTBEAT_INTERVAL="0900")
-        self.assertEqual(limits, [12 * 3600 + 300 + 7200, 900 + 400, 0])
+    def test_health_limits_are_derived_from_the_schedule(self):
+        # 12 h interval: main limit = interval + jitter cap (300) + 7200 reserve; LAPI = 300 + 400.
+        proc, limits = self._health_limits(RUN_EVERY_HOUR="12")
+        self.assertEqual(limits, [12 * 3600 + 300 + 7200, 700, 0])
         os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
         (self.run_dir / "health_limits").unlink()
-        _proc, limits = self._health_limits(
-            RUN_INTERVAL="08",
-            METRICS_BACKEND="influxdb2",
-            METRICS_INTERVAL="08",
-            HEALTHCHECK_MAX_AGE_SECONDS="0100",
-            API_HEARTBEAT_MAX_AGE_SECONDS="50",
+        _proc, limits = self._health_limits(RUN_INTERVAL="08", METRICS_BACKEND="influxdb2")
+        self.assertEqual(limits, [8 + 0 + 7200, 700, 10 * 60 + 300])
+
+    def test_removed_settings_warn_once_and_do_not_change_the_limits(self):
+        removed = (
+            "HEALTHCHECK_MAX_AGE_SECONDS",
+            "API_HEARTBEAT_MAX_AGE_SECONDS",
+            "METRICS_HEARTBEAT_MAX_AGE_SECONDS",
+            "API_HEARTBEAT_INTERVAL",
+            "METRICS_INTERVAL",
         )
-        self.assertEqual(limits, [100, 50, 8 * 10 + 300])
+        proc, limits = self._health_limits(
+            RUN_INTERVAL="08", METRICS_BACKEND="influxdb2", **dict.fromkeys(removed, "5")
+        )
+        self.assertEqual(limits, [8 + 0 + 7200, 700, 10 * 60 + 300])
+        proc.terminate()
+        rc, err = self._finish(proc)
+        self.assertEqual(rc, 0)
+        for name in removed:
+            self.assertEqual(err.count(f"{name} is no longer supported and is ignored"), 1, name)
 
     def test_healthcheck_runs_under_posix_sh_with_leading_zero_values(self):
         dockerfile = _DOCKERFILE.read_text(encoding="utf-8")
@@ -2113,12 +2101,12 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
         script = re.sub(r"/(data|tmp)/", lambda m: f"{self.data if m[1] == 'data' else self.run_dir}/", script)
         shell = shutil.which("dash") or "sh"
         # RUN_EVERY_HOUR=12 outlives the old fixed 8 h limit; leading zeros must stay decimal.
-        _proc, _limits = self._health_limits(RUN_EVERY_HOUR="12", API_HEARTBEAT_INTERVAL="0300", METRICS_BACKEND="none")
+        _proc, _limits = self._health_limits(RUN_EVERY_HOUR="12", METRICS_BACKEND="none")
         self._helper_pid("api_heartbeat.pid")
         for name in ("heartbeat", "api_heartbeat"):
             (self.data / name).touch()
         os.utime(self.data / "heartbeat", (time.time() - 9 * 3600,) * 2)
-        env = {**os.environ, "METRICS_BACKEND": "none", "METRICS_INTERVAL": "08"}
+        env = {**os.environ, "METRICS_BACKEND": "none"}
         run = subprocess.run([shell, "-ec", script], env=env, capture_output=True, text=True, check=False)
         self.assertEqual(run.returncode, 0, run.stderr)
         # A heartbeat older than the derived limit (12 h + 300 s + 2 h) is unhealthy.
@@ -2152,7 +2140,7 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
         self._assert_helper_death_stops_container("api_heartbeat.pid")
 
     def test_dead_metrics_loop_stops_container_with_exit_1(self):
-        self._assert_helper_death_stops_container("metrics.pid", METRICS_BACKEND="influxdb2", METRICS_INTERVAL="1")
+        self._assert_helper_death_stops_container("metrics.pid", METRICS_BACKEND="influxdb2")
 
     def test_helper_death_interrupts_the_inter_run_sleep(self):
         (self.stub / "main.rc").write_text("0")
@@ -2166,7 +2154,7 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
     def test_failing_helper_commands_do_not_end_the_container(self):
         (self.stub / "fail.heartbeat").write_text("")
         (self.stub / "fail.metrics").write_text("")
-        proc = self._start(METRICS_BACKEND="influxdb2", METRICS_INTERVAL="1")
+        proc = self._start(METRICS_BACKEND="influxdb2")
         self.assertTrue(
             self._wait_for(
                 lambda: (
@@ -2183,13 +2171,13 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
         self.assertEqual(rc, 0)
 
     def test_successful_metrics_snapshot_touches_its_heartbeat(self):
-        proc = self._start(METRICS_BACKEND="influxdb2", METRICS_INTERVAL="1")
+        proc = self._start(METRICS_BACKEND="influxdb2")
         self.assertTrue(self._wait_for((self.run_dir / "metrics_heartbeat").exists))
         proc.terminate()
         self._finish(proc)
 
     def test_stop_signal_terminates_running_jobs_and_exits_zero(self):
-        proc = self._start(METRICS_BACKEND="influxdb2", METRICS_INTERVAL="1")
+        proc = self._start(METRICS_BACKEND="influxdb2")
         self.assertTrue(self._wait_for((self.stub / "pids.main").exists))
         self.assertTrue(self._wait_for((self.stub / "pids.metrics").exists))
         pids = [int(x) for f in ("main", "metrics") for x in (self.stub / f"pids.{f}").read_text().split()]
@@ -2203,7 +2191,7 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
         # the stop signal too instead of being orphaned until SIGKILL.
         (self.stub / "slow.heartbeat").write_text("")
         (self.stub / "slow.metrics").write_text("")
-        proc = self._start(METRICS_BACKEND="influxdb2", METRICS_INTERVAL="1")
+        proc = self._start(METRICS_BACKEND="influxdb2")
         for kind in ("heartbeat", "metrics"):
             self.assertTrue(self._wait_for((self.stub / f"pids.{kind}").exists))
         pids = [int(x) for k in ("heartbeat", "metrics") for x in (self.stub / f"pids.{k}").read_text().split()]
@@ -2211,11 +2199,6 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
         rc, _err = self._finish(proc, timeout=5)
         self.assertEqual(rc, 0)
         self.assertEqual([p for p in pids if self._alive(p)], [])
-
-    def test_optional_metrics_max_age_is_validated(self):
-        rc, err = self._finish(self._start(METRICS_BACKEND="influxdb2", METRICS_HEARTBEAT_MAX_AGE_SECONDS="soon"))
-        self.assertEqual(rc, 1)
-        self.assertIn("METRICS_HEARTBEAT_MAX_AGE_SECONDS", err)
 
 
 if __name__ == "__main__":

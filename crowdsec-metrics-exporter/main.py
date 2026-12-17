@@ -14,9 +14,13 @@ watermark: every run sends the full current data set, and the backend collapses
 rows it has already stored. See `ALERT_DEDUP_KEYS` and `app.events.DEDUP_KEYS`.
 """
 
+import os
+import signal
 import sys
 from enum import Enum
 from typing import Any
+
+from gillbates_shutdown_handler import exit_on_signal
 
 from app.banner import print_banner
 from app.config import (
@@ -36,6 +40,7 @@ from app.crowdsec import (
     get_crowdsec_decisions,
     get_hostname,
     parse_record_id,
+    short_scenario,
 )
 from app.events import DEDUP_KEYS as EVENT_DEDUP_KEYS
 from app.events import ROLLUP as EVENT_ROLLUP
@@ -44,7 +49,6 @@ from app.influxdb import (
     format_influxdb_line_protocol,
     send_to_influxdb,
 )
-from app.kbinterrupt import register_handlers
 from app.logger import (
     print_debug,
     print_error,
@@ -60,6 +64,7 @@ from app.questdb import (
     questdb_rollup_baseline,
     send_to_questdb,
 )
+from app.settings_compat import CHECKED_MARKER, removed_setting_messages
 
 # Columns that identify an alert row in QuestDB, passed to
 # `DEDUP ENABLE UPSERT KEYS`. These are exactly the tag columns written by
@@ -200,12 +205,16 @@ def export_events(hostname: str) -> bool:
     return complete
 
 
+def _log_interrupt(signum: int) -> None:
+    print_warning(f"Interrupted by {signal.Signals(signum).name}. Exiting cleanly")
+
+
 def main() -> int:
     """Fetch alerts from CrowdSec and export them to the configured backend.
 
     Returns the process exit code: 0 on success (including "nothing to send"),
     1 when the CrowdSec fetch or the backend write failed (including a TLS
-    handshake rejection or, for QuestDB, a server that is not version 10.x, a
+    handshake rejection or, for QuestDB, a server older than version 10, a
     dedup gate that could not be verified or a configured TTL that could not be
     set), or when the data is incomplete
     (fetch ceiling reached, records with a missing or invalid id, alerts or events
@@ -215,7 +224,12 @@ def main() -> int:
     print_banner()
     print_info(f"Starting CrowdSec → {METRICS_BACKEND} export")
 
-    register_handlers()
+    exit_on_signal(_log_interrupt)
+
+    # The container entrypoint already warned once at start; direct runs warn on every run.
+    if not os.environ.get(CHECKED_MARKER):
+        for message in removed_setting_messages(os.environ):
+            print_warning(message)
 
     if METRICS_BACKEND == "influxdb2":
         warn_insecure_transport()
@@ -256,8 +270,8 @@ def main() -> int:
             print_warning(f"Skipping decision with a missing or invalid id: {decision.get('id')!r}")
             skipped_count += 1
             continue
-        scenario = decision.get("scenario")
-        if scenario is not None and not isinstance(scenario, str):
+        scenario = short_scenario(decision.get("scenario"))
+        if scenario is None:
             print_warning(f"Skipping decision {alert_id} with a non-text scenario")
             skipped_count += 1
             continue
@@ -267,17 +281,17 @@ def main() -> int:
         alerts.append(
             {
                 "alert_id": alert_id,
-                "ip_address": source.get("ip") or "",
-                "as_name": source.get("as_name") or "",
-                "as_number": source.get("as_number") or 0,
+                "ip_address": source.get("ip"),
+                "as_name": source.get("as_name"),
+                "as_number": source.get("as_number"),
                 "latitude": source.get("latitude"),
                 "longitude": source.get("longitude"),
                 "country": str(source.get("cn") or "").upper(),
                 "abuse_email": get_abuse_contact(source.get("ip") or ""),
                 "events_count": decision.get("events_count", 0),
-                "scenario": (scenario or "").split("/")[-1],
-                "message": decision.get("message", ""),
-                "start_at": decision.get("start_at", ""),
+                "scenario": scenario,
+                "message": decision.get("message"),
+                "start_at": decision.get("start_at"),
             }
         )
 

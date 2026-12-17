@@ -41,6 +41,10 @@ git clone https://github.com/Gill-Bates/crowdsec-toolbox.git
 cd crowdsec-toolbox
 python3.14 -m venv .venv && source .venv/bin/activate
 pip install --upgrade "pip>=25.1"
+# private repo, local checkout: every gillbates-* package of the tools' [project].dependencies
+for pkg in logging shutdown-handler influxdb-client questdb-client crowdsec-lapi-client smtp-client geoip public-ip; do
+    pip install -e "/opt/python-libraries/packages/$pkg"
+done
 pip install --group crowdsec-abuse-reporter/pyproject.toml:default \
             --group crowdsec-abuse-reporter/pyproject.toml:dev \
             --group crowdsec-metrics-exporter/pyproject.toml:default \
@@ -51,7 +55,11 @@ Installing both tools' `default` and `dev` groups is what CI does, and it is wha
 lets ruff resolve imports across the whole repository in one pass.
 
 !!! warning "pip 25.1 or newer"
-    `pip install --group` is what reads the PEP 735 groups.
+    `pip install --group` is what reads the PEP 735 groups. The `gillbates-*` packages
+    sit in `[project].dependencies`, which `--group` does not read, hence the
+    separate editable install above. CI and the Docker builds install them from the pinned git
+    tags of the private `python-libraries` repository with a token (`RELEASE_TOKEN`, see
+    [Pipelines](pipelines.md#secrets)).
 
 ## Conventions
 
@@ -63,9 +71,13 @@ lets ruff resolve imports across the whole repository in one pass.
 - **Keep changes scoped to one tool.** Do not refactor across the toolbox.
 
 !!! danger "The duplication is intentional"
-    `logger.py`, `config.py` and friends exist separately in both tools on
-    purpose, so each deploys and upgrades independently. Do not extract them into
-    a shared package.
+    `config.py` and friends exist separately in both tools on purpose, so each
+    deploys and upgrades independently. Do not extract them into a shared package.
+    The exceptions are the external `gillbates-*` packages of `Gill-Bates/python-libraries`
+    (pinned by tag, listed in each tool's `[project].dependencies`): logging, shutdown handling and
+    the InfluxDB and QuestDB clients and the LAPI client in both tools, SMTP delivery, GeoIP
+    and public-IP detection in the abuse reporter. For local
+    development install the packages editable, as shown above.
 
 ## Adding a dependency
 

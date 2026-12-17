@@ -18,32 +18,33 @@ import atexit
 import ipaddress
 import json
 import math
-import signal
+import sqlite3
 import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from app.abuse import UncertainSendError, send_abuse_mail
+from gillbates_shutdown_handler import SignalFlag
+from gillbates_smtp_client import MAX_DELAY
+
+from app.abuse import BACKOFF_FACTOR, MAX_RETRIES, RETRY_DELAY, SMTP_TIMEOUT, UncertainSendError, send_abuse_mail
 from app.abuse import split_recipients as _split_abuse_contacts
 from app.abuse import validate_email as _validate_abuse_email
 from app.abusix import extract_abuse_contact, get_active_nameservers
+from app.adaptive import MailPacer, pending_reap_minutes, worst_case_send_seconds
+from app.autowhitelist import auto_whitelisted_asns, detect_own_asns
 from app.banner import print_banner
 from app.config import (
     BCC,
     DB_RETENTION_DAYS,
     HOSTNAME_OVERRIDE,
     LOG_LEVEL,
-    MAIL_CHUNK_SIZE,
-    MAX_ALERTS_PER_RUN,
     METRICS_BACKEND,
     METRICS_ENABLED,
     METRICS_ONLY,
-    METRICS_OUTBOX_MAX_ROWS,
-    PENDING_REAP_MINUTES,
-    SLEEP_BETWEEN_CHUNKS,
-    SLEEP_BETWEEN_MAILS,
+    RUN_INTERVAL_SECONDS,
     WHITELISTED_ASN,
+    WHITELISTED_NETWORKS,
     normalize_asn,
 )
 from app.crowdsec import (
@@ -93,9 +94,21 @@ from app.metrics import (
     format_report_line,
     get_source_host,
     measurement_name,
+    outbox_limits,
     write_points,
 )
 from app.reportbody import build_mail_body, build_xarf_report
+
+# A claimed row older than one send can possibly last belongs to a dead run.
+PENDING_REAP_MINUTES = pending_reap_minutes(
+    worst_case_send_seconds(
+        timeout=SMTP_TIMEOUT,
+        max_retries=MAX_RETRIES,
+        retry_delay=RETRY_DELAY,
+        backoff=BACKOFF_FACTOR,
+        max_delay=MAX_DELAY,
+    )
+)
 
 IPV4_PREFIX_LENGTH = 24
 IPV6_PREFIX_LENGTH = 48
@@ -121,6 +134,8 @@ class ProcessResult:
     error_type: str | None = None
     error_details: str | None = None
     processing_time: float = 0.0
+    # Duration of the SMTP send alone; the input of the mail pacing.
+    send_seconds: float = 0.0
     db_error: bool = False
     # True once a claimed send was attempted (sent or send_error): these are
     # the outcomes exported to the metrics backend.
@@ -140,7 +155,6 @@ class ProcessingStats:
     invalid_alert_ids: int = 0
     whitelisted_asns: int = 0
     already_processed: int = 0
-    skipped_due_to_limit: int = 0
     metrics_errors: int = 0
     total_processing_time: float = 0.0
     start_time: float = 0.0
@@ -149,7 +163,7 @@ class ProcessingStats:
         """Count alerts that were handled (sent, no contact, DNS or send error).
 
         Alerts filtered out before handling (already processed, invalid IP or ID,
-        skipped by the limit) are excluded.
+        whitelisted) are excluded.
         """
         return self.mails_sent + self.no_contact + self.dns_errors + self.send_errors
 
@@ -164,25 +178,15 @@ class ProcessingStats:
         return time.monotonic() - self.start_time
 
 
-class GracefulInterruptHandler:
+class GracefulInterruptHandler(SignalFlag):
     """Context manager that records SIGINT/SIGTERM so the current step can finish."""
 
-    def __init__(self):
-        self.interrupted = False
-        self.original_handlers = {}
-
-    def __enter__(self):
-        self.original_handlers[signal.SIGINT] = signal.signal(signal.SIGINT, self.handler)
-        self.original_handlers[signal.SIGTERM] = signal.signal(signal.SIGTERM, self.handler)
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        for sig, handler in self.original_handlers.items():
-            signal.signal(sig, handler)
-
-    def handler(self, signum, _frame):
-        self.interrupted = True
-        print_config_info(f"Received interrupt signal {signum}, finishing current operation")
+    def __init__(self) -> None:
+        super().__init__(
+            on_signal=lambda signum: print_config_info(
+                f"Received interrupt signal {signum}, finishing current operation"
+            )
+        )
 
 
 def get_alert_id(alert: dict) -> int | None:
@@ -203,12 +207,16 @@ def get_alert_id(alert: dict) -> int | None:
     if raw_id is None:
         raw_id = alert.get("id")
 
+    if isinstance(raw_id, bool):
+        return None
+    if not isinstance(raw_id, int | str):
+        return None
     try:
         alert_id = int(raw_id)
-    except ValueError, TypeError:
+    except ValueError:
         return None
 
-    return alert_id if alert_id > 0 else None
+    return alert_id if 0 < alert_id <= 9_223_372_036_854_775_807 else None
 
 
 def _alert_source(alert: dict) -> dict:
@@ -352,14 +360,15 @@ def build_whitelisted_asn_rows(
     decisions: list[dict] | None = None,
 ) -> list[tuple[str, str]]:
     """Return whitelisted ASNs with best-effort provider names for display."""
-    if not WHITELISTED_ASN:
+    whitelisted = _effective_whitelisted_asn()
+    if not whitelisted:
         return []
 
-    providers_by_asn = dict.fromkeys(sorted(WHITELISTED_ASN, key=int), "unknown")
+    providers_by_asn = dict.fromkeys(sorted(whitelisted, key=int), "unknown")
     try:
         from app.geoip import lookup_asn_providers
 
-        providers_by_asn.update(lookup_asn_providers(WHITELISTED_ASN))
+        providers_by_asn.update(lookup_asn_providers(whitelisted))
     except Exception as exc:
         print_debug(f"ASN provider lookup failed: {exc}")
 
@@ -419,11 +428,11 @@ def get_alert_confidence(alert: dict) -> float:
             continue
         try:
             confidence = float(value)
-        except TypeError, ValueError:
+        except OverflowError, TypeError, ValueError:
             continue
         # float() accepts 'nan'/'inf'. NaN loses every comparison and +inf wins
         # all of them, so a non-finite upstream value would silently distort
-        # both the subnet dedup tie-break and the MAX_ALERTS_PER_RUN ranking.
+        # the subnet dedup tie-break.
         if math.isfinite(confidence):
             return confidence
     return 1.0
@@ -460,22 +469,22 @@ def is_valid_public_ip(ip: str, alert_id: int = 0) -> bool:
 
 def deduplicate_and_filter_alerts(
     decisions: list[dict], processed_alert_ids: set[tuple[int, str]]
-) -> tuple[list[dict], int, int, int, int]:
+) -> tuple[list[dict], int, int, int]:
     """Filter and subnet-deduplicate decisions in one pass.
 
     Skips invalid IDs, already processed pairs, whitelisted ASNs and non-public
     IPs. Keeps one alert per IPv4 /24 or IPv6 /48 (highest confidence, then
-    newest ID) and caps the result at MAX_ALERTS_PER_RUN.
+    newest ID).
 
     Returns:
         Tuple of (
             alerts_to_process,
             invalid_ip_count,
             invalid_alert_id_count,
-            skipped_limit_count,
             whitelisted_count,
         )
     """
+    whitelisted_asns = _effective_whitelisted_asn()
     ipv4_subnet_to_alert: dict[str, dict] = {}
     ipv6_subnet_to_alert: dict[str, dict] = {}
     invalid_ip_count = 0
@@ -497,8 +506,14 @@ def deduplicate_and_filter_alerts(
 
         # Skip whitelisted ASNs (normalized to bare digits for a robust match)
         asn = normalize_asn(get_alert_asn(alert))
-        if asn and asn in WHITELISTED_ASN:
+        if asn and asn in whitelisted_asns:
             print_config_info(f"Skipping whitelisted ASN AS{asn} (Alert {alert_id})")
+            whitelisted_count += 1
+            continue
+
+        network = _whitelisted_network_for_ip(ip)
+        if network:
+            print_config_info(f"Skipping whitelisted network {network} (Alert {alert_id})")
             whitelisted_count += 1
             continue
 
@@ -537,19 +552,6 @@ def deduplicate_and_filter_alerts(
     alerts_to_process.extend(ipv4_subnet_to_alert.values())
     alerts_to_process.extend(ipv6_subnet_to_alert.values())
 
-    # Apply alert limit if configured. Sort by priority first (higher
-    # confidence, then newer alert id) so the cap keeps the most relevant
-    # alerts instead of an arbitrary dict-insertion order.
-    if MAX_ALERTS_PER_RUN and len(alerts_to_process) > MAX_ALERTS_PER_RUN:
-        alerts_to_process.sort(
-            key=lambda a: (get_alert_confidence(a), get_alert_id(a) or 0),
-            reverse=True,
-        )
-        skipped = len(alerts_to_process) - MAX_ALERTS_PER_RUN
-        alerts_to_process = alerts_to_process[:MAX_ALERTS_PER_RUN]
-    else:
-        skipped = 0
-
     total_dedup_count = len(ipv4_subnet_to_alert) + len(ipv6_subnet_to_alert)
 
     if total_dedup_count > 0:
@@ -562,7 +564,6 @@ def deduplicate_and_filter_alerts(
         alerts_to_process,
         invalid_ip_count,
         invalid_alert_id_count,
-        skipped,
         whitelisted_count,
     )
 
@@ -653,6 +654,22 @@ def build_report_point(alert: dict, result: ProcessResult, hostname: str, timest
     )
 
 
+def _effective_whitelisted_asn() -> frozenset[str]:
+    """Manual WHITELISTED_ASN plus the auto-detected own ASN(s)."""
+    return WHITELISTED_ASN | auto_whitelisted_asns()
+
+
+def _whitelisted_network_for_ip(ip: str) -> str:
+    """Return the whitelisted network containing ``ip``, or '' when none does."""
+    if not WHITELISTED_NETWORKS:
+        return ""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return ""
+    return next((str(network) for network in WHITELISTED_NETWORKS if address in network), "")
+
+
 def _whitelisted_asn_for_alert(alert: dict, ip: str) -> str:
     """Return the whitelisted ASN matching this alert, or '' when none matches.
 
@@ -660,7 +677,8 @@ def _whitelisted_asn_for_alert(alert: dict, ip: str) -> str:
     opinion. An unknown ASN stays reportable: failing closed would silence every
     report whenever the GeoIP database is missing.
     """
-    if not WHITELISTED_ASN:
+    whitelisted = _effective_whitelisted_asn()
+    if not whitelisted:
         return ""
     candidates = [normalize_asn(get_alert_asn(alert))]
     try:
@@ -671,7 +689,7 @@ def _whitelisted_asn_for_alert(alert: dict, ip: str) -> str:
             candidates.append(normalize_asn(geo_asn))
     except Exception as exc:
         print_debug(f"GeoIP ASN check skipped for {ip}: {exc}")
-    return next((asn for asn in candidates if asn and asn in WHITELISTED_ASN), "")
+    return next((asn for asn in candidates if asn and asn in whitelisted), "")
 
 
 def process_single_alert(alert: dict, alert_index: int, total_alerts: int, hostname: str) -> ProcessResult:
@@ -685,6 +703,17 @@ def process_single_alert(alert: dict, alert_index: int, total_alerts: int, hostn
     asn = _whitelisted_asn_for_alert(alert, ip)
     if asn:
         print_config_info(f"Blocked whitelisted ASN AS{asn} before send (Alert {alert_id})")
+        return ProcessResult(
+            success=False,
+            alert_id=alert_id,
+            ip=ip,
+            scenario=scenario,
+            error_type="whitelisted",
+        )
+
+    network = _whitelisted_network_for_ip(ip)
+    if network:
+        print_config_info(f"Blocked whitelisted network {network} before send (Alert {alert_id})")
         return ProcessResult(
             success=False,
             alert_id=alert_id,
@@ -759,7 +788,9 @@ def process_single_alert(alert: dict, alert_index: int, total_alerts: int, hostn
         )
 
     # Step 3: Send abuse report
+    send_started = time.monotonic()
     success, error_msg = send_abuse_report(alert, recipient, hostname)
+    send_seconds = time.monotonic() - send_started
     processing_time = time.monotonic() - start_time
 
     # Step 4: Persist the outcome (transition out of 'pending')
@@ -790,6 +821,7 @@ def process_single_alert(alert: dict, alert_index: int, total_alerts: int, hostn
             scenario=scenario,
             recipient=recipient,
             processing_time=processing_time,
+            send_seconds=send_seconds,
             db_error=db_error,
             finalized=True,
         )
@@ -803,39 +835,32 @@ def process_single_alert(alert: dict, alert_index: int, total_alerts: int, hostn
         error_type="send_error",
         error_details=error_msg,
         processing_time=processing_time,
+        send_seconds=send_seconds,
         db_error=db_error,
         finalized=True,
     )
 
 
-def sleep_between_mails(
-    has_more_alerts: bool,
-    last_result_success: bool,
+def pace_after_send(
+    pacer: MailPacer,
+    result: ProcessResult,
+    *,
+    remaining: int,
+    elapsed_seconds: float,
     interrupt_handler: GracefulInterruptHandler,
 ) -> None:
-    """Sleep between mails after a successful send, if rate limiting is configured.
+    """Feed a finished send to the pacer and wait the derived delay before the next one.
 
-    Args:
-        has_more_alerts: Whether another alert will be processed afterwards
-        last_result_success: Whether the last email was sent successfully
-        interrupt_handler: Handler whose flag aborts the sleep on a stop signal
+    Only an actual SMTP exchange counts; a failed send is server pushback and lengthens the delay.
     """
-    if SLEEP_BETWEEN_MAILS <= 0:
+    if not (result.success or result.error_type == "send_error"):
         return
-
-    if last_result_success and has_more_alerts:
-        print_debug(f"Rate limiting: Sleeping {SLEEP_BETWEEN_MAILS} seconds...")
-        # Use the interruptible variant so a container stop during the rate-limit
-        # pause is honored promptly instead of blocking until Docker SIGKILLs us.
-        interruptible_sleep(SLEEP_BETWEEN_MAILS, interrupt_handler)
-
-
-def chunk_alerts(alerts: list[dict], chunk_size: int) -> list[list[dict]]:
-    """Split alerts into chunks of chunk_size. A size <= 0 disables chunking
-    (returns a single chunk with all alerts)."""
-    if chunk_size <= 0 or len(alerts) <= chunk_size:
-        return [alerts] if alerts else []
-    return [alerts[i : i + chunk_size] for i in range(0, len(alerts), chunk_size)]
+    pacer.record(latency_seconds=result.send_seconds, pushed_back=not result.success)
+    delay = pacer.delay(remaining=remaining, elapsed_seconds=elapsed_seconds)
+    if delay > 0:
+        print_debug(f"Pacing: sleeping {delay:.0f} seconds...")
+        # The interruptible variant honors a container stop during the pause instead of blocking until SIGKILL.
+        interruptible_sleep(math.ceil(delay), interrupt_handler)
 
 
 def interruptible_sleep(seconds: int, interrupt_handler: GracefulInterruptHandler) -> None:
@@ -887,8 +912,6 @@ def print_detailed_summary(
         overview_rows.append(("Invalid alert IDs", str(stats.invalid_alert_ids)))
     if stats.whitelisted_asns:
         overview_rows.append(("Whitelisted ASNs", str(stats.whitelisted_asns)))
-    if stats.skipped_due_to_limit:
-        overview_rows.append(("Skipped due to limit", str(stats.skipped_due_to_limit)))
     overview_rows.append(("Handled in this run", str(stats.handled_alerts())))
     _print_summary_section("Overview", overview_rows)
 
@@ -962,16 +985,17 @@ def _run_metrics_snapshot(hostname: str) -> int:
 
 
 def _metrics_outbox_is_saturated() -> bool:
-    """True when the outbox is within 10% of METRICS_OUTBOX_MAX_ROWS.
+    """True when the outbox is within 10% of its row bound.
 
     The threshold is what turns a deferred batch into a failed run. Below it the
     points are merely waiting and the run is healthy; at it only 10% headroom
     remains, so a new batch may exceed the bound and cause pruning.
-    With the bound disabled (0) the spool is unbounded, so it can never saturate.
     """
-    if METRICS_OUTBOX_MAX_ROWS <= 0:
-        return False
-    return count_metric_points() >= int(METRICS_OUTBOX_MAX_ROWS * 0.9)
+    try:
+        return count_metric_points() >= int(outbox_limits()[0] * 0.9)
+    except sqlite3.Error as e:
+        print_database_error(0, f"Could not check metrics outbox saturation: {e}")
+        return True
 
 
 def _early_exit_code(stats: ProcessingStats) -> int:
@@ -1030,7 +1054,7 @@ def _run(started_at: str) -> int:
             # the reporting identity for QuestDB: measurement_name() ignores
             # `hostname` there and uses QUESTDB_TABLE instead (metrics.py), so
             # calling get_node_ip() would just be a redundant public-IP lookup
-            # on every METRICS_INTERVAL tick, on top of the one each full run
+            # on every metrics snapshot tick, on top of the one each full run
             # (run_once in entrypoint.sh) already performs. InfluxDB 2.x uses
             # `hostname` as the measurement name, so it still needs the lookup.
             if METRICS_BACKEND == "questdb":
@@ -1047,20 +1071,12 @@ def _run(started_at: str) -> int:
         stats.start_time = time.monotonic()
 
         print_config_info("Starting CrowdSec abuse mail export")
-        chunking = f"{MAIL_CHUNK_SIZE} mails per chunk" + (
-            f", {SLEEP_BETWEEN_CHUNKS}s between chunks" if SLEEP_BETWEEN_CHUNKS > 0 else ""
-        )
         settings = [
             f"reporting from {hostname}",
             f"DNS resolvers {', '.join(get_active_nameservers()) or 'system'}",
             f"prefix /{IPV4_PREFIX_LENGTH} (IPv4), /{IPV6_PREFIX_LENGTH} (IPv6)",
         ]
-        if MAX_ALERTS_PER_RUN:
-            settings.append(f"alert limit {MAX_ALERTS_PER_RUN} per run")
-        if SLEEP_BETWEEN_MAILS > 0:
-            settings.append(f"rate limit {SLEEP_BETWEEN_MAILS}s between emails")
-        if MAIL_CHUNK_SIZE > 0:
-            settings.append(f"chunked sending {chunking}")
+        settings.append("adaptive mail pacing")
         if METRICS_ENABLED:
             settings.append(f"metrics backend {METRICS_BACKEND}")
         print_config_info(f"Settings: {'; '.join(settings)}")
@@ -1100,6 +1116,7 @@ def _run(started_at: str) -> int:
         # above resolved every entry to "unknown" whenever the database was not
         # on disk yet — a cold start without an image baseline, or a run whose
         # first action is to download it.
+        detect_own_asns()
         print_whitelisted_asn_table()
 
         try:
@@ -1120,11 +1137,10 @@ def _run(started_at: str) -> int:
         # Mark reports left 'pending' by a crashed/killed earlier run as
         # 'unknown_send_state' (non-fatal). They are never retried: SMTP may
         # already have accepted the mail, and at-most-once beats a duplicate.
-        if PENDING_REAP_MINUTES > 0:
-            try:
-                reap_stale_pending(PENDING_REAP_MINUTES)
-            except Exception as e:
-                print_database_error(0, f"Pending reaper failed (non-fatal): {e}")
+        try:
+            reap_stale_pending(PENDING_REAP_MINUTES)
+        except Exception as e:
+            print_database_error(0, f"Pending reaper failed (non-fatal): {e}")
 
         # Lightweight maintenance: ANALYZE calibration + WAL trim.
         run_db_maintenance()
@@ -1133,14 +1149,11 @@ def _run(started_at: str) -> int:
         # it. Doing it here rather than only at the end means a backend that came
         # back is drained even if this run finds no new alerts to report.
         if METRICS_ENABLED:
-            outstanding = count_metric_points()
-            if outstanding:
-                print_config_info(f"Retrying {outstanding} spooled metrics point(s) from an earlier run")
-                try:
-                    flush_points()
-                except MetricsError as e:
-                    stats.metrics_errors += 1
-                    print_database_error(0, str(e))
+            try:
+                flush_points()
+            except MetricsError as e:
+                stats.metrics_errors += 1
+                print_database_error(0, str(e))
 
         # Lifetime statistics — shown once per run so trends are visible in logs.
         try:
@@ -1188,12 +1201,10 @@ def _run(started_at: str) -> int:
             alerts_to_process,
             invalid_ip_count,
             invalid_alert_id_count,
-            skipped_count,
             whitelisted_count,
         ) = deduplicate_and_filter_alerts(decisions, processed_alert_ids)
         stats.invalid_ips = invalid_ip_count
         stats.invalid_alert_ids = invalid_alert_id_count
-        stats.skipped_due_to_limit = skipped_count
         stats.whitelisted_asns = whitelisted_count
 
         if not alerts_to_process:
@@ -1205,75 +1216,59 @@ def _run(started_at: str) -> int:
                 print_stat_item("Invalid alert IDs", str(stats.invalid_alert_ids))
             if stats.whitelisted_asns:
                 print_stat_item("Whitelisted ASNs", str(stats.whitelisted_asns))
-            if stats.skipped_due_to_limit:
-                print_stat_item("Skipped due to limit", str(stats.skipped_due_to_limit))
             print_config_info("Processing completed successfully!")
             return _early_exit_code(stats)
 
         print_config_info(f"After filtering: {len(alerts_to_process)} alerts require processing")
 
-        # Process alerts in chunks with optional throttling between chunks
+        # Mails are paced by what the SMTP server shows (latency, refusals) within the run interval
         mails_sent_details: list[tuple[int, str, str, str]] = []
         metric_lines: list[str] = []
         total_to_process = len(alerts_to_process)
-        chunks = chunk_alerts(alerts_to_process, MAIL_CHUNK_SIZE)
-        processed = 0
+        pacer = MailPacer(RUN_INTERVAL_SECONDS)
+        send_phase_started = time.monotonic()
 
-        for chunk_index, chunk in enumerate(chunks):
+        for processed, alert in enumerate(alerts_to_process, start=1):
             if interrupt_handler.interrupted:
                 print_config_info("Interrupt received, stopping processing")
                 break
 
-            if len(chunks) > 1:
-                print_config_info(f"Processing chunk {chunk_index + 1}/{len(chunks)} ({len(chunk)} alerts)")
+            result = process_single_alert(alert, processed, total_to_process, hostname)
 
-            for alert in chunk:
-                if interrupt_handler.interrupted:
-                    print_config_info("Interrupt received, stopping processing")
-                    break
+            stats.total_processing_time += result.processing_time
 
-                processed += 1
-                result = process_single_alert(alert, processed, total_to_process, hostname)
+            if METRICS_ENABLED and result.finalized:
+                try:
+                    metric_lines.append(build_report_point(alert, result, hostname))
+                except (TypeError, ValueError) as e:
+                    stats.metrics_errors += 1
+                    print_database_error(result.alert_id or 0, f"Failed to build metrics point: {e}")
 
-                stats.total_processing_time += result.processing_time
+            # Update statistics for real-time display
+            if result.success and result.recipient:
+                mails_sent_details.append((result.alert_id, result.ip, result.scenario, result.recipient))
+                stats.mails_sent += 1
+            elif result.error_type == "no_contact":
+                stats.no_contact += 1
+            elif result.error_type == "dns_error":
+                stats.dns_errors += 1
+            elif result.error_type == "send_error":
+                stats.send_errors += 1
+            elif result.error_type == "whitelisted":
+                stats.whitelisted_asns += 1
+            elif result.error_type == "already_handled":
+                stats.already_processed += 1
 
-                if METRICS_ENABLED and result.finalized:
-                    try:
-                        metric_lines.append(build_report_point(alert, result, hostname))
-                    except (TypeError, ValueError) as e:
-                        stats.metrics_errors += 1
-                        print_database_error(result.alert_id or 0, f"Failed to build metrics point: {e}")
+            if result.db_error:
+                stats.database_errors += 1
 
-                # Update statistics for real-time display
-                if result.success and result.recipient:
-                    mails_sent_details.append((result.alert_id, result.ip, result.scenario, result.recipient))
-                    stats.mails_sent += 1
-                elif result.error_type == "no_contact":
-                    stats.no_contact += 1
-                elif result.error_type == "dns_error":
-                    stats.dns_errors += 1
-                elif result.error_type == "send_error":
-                    stats.send_errors += 1
-                elif result.error_type == "whitelisted":
-                    stats.whitelisted_asns += 1
-                elif result.error_type == "already_handled":
-                    stats.already_processed += 1
-
-                if result.db_error:
-                    stats.database_errors += 1
-
-                # Sleep between successful emails for rate limiting
-                has_more_alerts = processed < total_to_process
-                sleep_between_mails(has_more_alerts, result.success, interrupt_handler)
-
-            # Throttle between chunks (skip after the final chunk)
-            is_last_chunk = chunk_index == len(chunks) - 1
-            if SLEEP_BETWEEN_CHUNKS > 0 and not is_last_chunk and not interrupt_handler.interrupted:
-                print_config_info(
-                    f"Chunk {chunk_index + 1}/{len(chunks)} complete — "
-                    f"throttling {SLEEP_BETWEEN_CHUNKS}s before next chunk..."
-                )
-                interruptible_sleep(SLEEP_BETWEEN_CHUNKS, interrupt_handler)
+            pace_after_send(
+                pacer,
+                result,
+                remaining=total_to_process - processed,
+                elapsed_seconds=time.monotonic() - send_phase_started,
+                interrupt_handler=interrupt_handler,
+            )
 
         # One batch write per run, also after an interrupt so already-sent
         # reports are not held back. The points are spooled to SQLite first, so a

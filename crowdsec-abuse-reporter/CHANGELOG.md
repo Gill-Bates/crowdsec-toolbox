@@ -1,3 +1,24 @@
+## [1.1.0] - 2026-12-17
+
+- `New` `AUTOWHITELIST` (on by default) whitelists the ASN of the host's own public IP and re-checks it at an interval derived from the run interval, so the host never reports itself.
+- `New` `WHITELISTED_NETWORKS` lists own IP addresses and CIDR ranges that are never reported; an invalid entry stops startup.
+- `New` After the start banner, a release check shows whether a newer crowdsec-toolbox release exists. It stays silent when offline and never delays or fails the start.
+- `Changed` **Breaking:** SMTP always uses STARTTLS and the server must present a certificate (self-signed works with `SMTP_VALIDATE_CERTIFICATE=false`); `SMTP_USE_TLS` is removed. Permanent SMTP errors are no longer retried.
+- `Changed` A run handles every alert that passes the filters; `MAX_ALERTS_PER_RUN` is removed.
+- `Changed` Timeouts, retries, heartbeats, the metrics spool limits and the health limits are built in; the health limits follow `RUN_INTERVAL` or `RUN_EVERY_HOUR`. `PUBLIC_IP_TIMEOUT`, `ABUSIX_TIMEOUT`, `ABUSIX_DNS_LIFETIME`, `REQUEST_TIMEOUT`, `METRICS_WRITE_RETRIES`, `METRICS_RETRY_BACKOFF`, `METRICS_OUTBOX_MAX_ROWS`, `METRICS_OUTBOX_MAX_AGE_DAYS`, `HEALTHCHECK_MAX_AGE_SECONDS`, `API_HEARTBEAT_MAX_AGE_SECONDS`, `METRICS_HEARTBEAT_MAX_AGE_SECONDS`, `API_HEARTBEAT_INTERVAL` and `METRICS_INTERVAL` are removed; old values are ignored.
+- `Changed` Tuning settings are derived at runtime instead of configured; old values are ignored with one warning each. `CROWDSEC_LAPI_TIMEOUT` follows the measured LAPI round trip, `CROWDSEC_DETAIL_LIMIT` the run interval and that round trip, `CROWDSEC_FETCH_ALERT_DETAILS` is always on, `SLEEP_BETWEEN_MAILS`, `MAIL_CHUNK_SIZE` and `SLEEP_BETWEEN_CHUNKS` become adaptive send pacing (SMTP latency, refusals, run budget), `AUTOWHITELIST_INTERVAL` follows the run interval, `PENDING_REAP_MINUTES` the worst-case duration of one send, and `PUBLIC_IP_DETECTION` is always on with the local address as fallback. `DB_RETENTION_DAYS` is optional and defaults to the `QUESTDB_TTL` with QuestDB, otherwise 365.
+- `Changed` `INFLUXDB_URL` and `QUESTDB_URL` accept `scheme://host:port`, which replaces `INFLUXDB_PORT`, `INFLUXDB_USE_HTTPS`, `QUESTDB_PORT` and `QUESTDB_USE_HTTPS`; a leftover value still fills what the URL leaves open and warns.
+- `Changed` The public IP of the reporting identity is detected through several HTTPS and DNS services and uses IPv6 when there is no IPv4.
+- `Changed` QuestDB, InfluxDB and LAPI alert-detail requests retry transient errors, including HTTP 429 and 5xx with `Retry-After`; alert details are used only when their events are complete.
+- `Changed` QuestDB 10 or newer is accepted instead of exactly 10.x.
+- `Changed` Docker Hub keeps only the newest release: a rebuilt version replaces its image, and older version tags are removed once a newer stable release is out.
+- `Fix` Reports of different alerts with the same tags and time no longer overwrite each other in InfluxDB and QuestDB.
+- `Fix` `local_api_credentials.yaml` is read correctly when it contains nested `url`, `login` or `password` keys or quoted values, and a blank LAPI URL is rejected.
+- `Security` Credentials embedded in a URL (`https://user:secret@host/path`) in report fields are masked in the mail text and the X-ARF evidence.
+
+<details markdown="1">
+<summary>Previous versions...</summary>
+
 ## [1.0.3] - 2026-11-20
 
 - `New` `QUESTDB_DOWNSAMPLING=low|medium|high` (off by default) adds a QuestDB rollup of the report table with the same profiles as the metrics exporter; the rollup keeps `host`, `country`, `scenario` and `status` and aggregates counts and processing time.
@@ -21,9 +42,6 @@
 - `Security` Folded (multi-line) `Authorization`, `Cookie` and similar header values are now redacted completely in mail text and X-ARF evidence.
 - `Security` `SMTP_SENDER` must be a plain e-mail address; anything else (empty, `Name <addr>`, no domain) stops startup instead of producing invalid X-ARF reports.
 - `Security` Control characters in log messages (ESC, tab, Unicode line separators) are escaped, so untrusted values cannot forge log lines or terminal output.
-
-<details markdown="1">
-<summary>Previous versions...</summary>
 
 ## [1.0.2] - 2026-11-19
 

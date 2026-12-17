@@ -1,3 +1,22 @@
+## [1.1.0] - 2026-12-17
+
+- `New` After the start banner, a release check shows whether a newer crowdsec-toolbox release exists. It stays silent when offline and never delays or fails the start.
+- `Changed` The settings template shrinks from 34 to 22 variables. `CROWDSEC_LAPI_TIMEOUT`, `REQUEST_TIMEOUT`, `CROWDSEC_ALERT_LIMIT` and `EVENTS_SINCE` are derived at runtime from the run interval, the payload size, the LAPI's own pagination and the QuestDB retention (see the configuration page); a leftover value is named in one startup warning and not read.
+- `Changed` `INFLUXDB_URL` and `QUESTDB_URL` take an `http(s)://host[:port]` URL that carries scheme and port. A bare host keeps working with `*_PORT` and `*_USE_HTTPS`, which are deprecated and logged. `RUN_EVERY_HOUR` is a deprecated alias of `RUN_INTERVAL`.
+- `Changed` `METRICS_BACKEND=influxdb2` requires `INFLUXDB_TOKEN`; an empty token stops startup instead of failing at the first write.
+- `Changed` QuestDB writes retry connection errors, HTTP 429 and 5xx (honouring `Retry-After`), and InfluxDB writes are sent in batches of at most 5000 lines.
+- `Changed` QuestDB 10 or newer is accepted instead of exactly 10.x.
+- `Changed` `HEALTHCHECK_MAX_AGE_SECONDS` is removed: the health limit follows `RUN_INTERVAL` or `RUN_EVERY_HOUR` (at least 900 s), and an old value only logs a warning.
+- `Changed` Docker Hub keeps only the newest release: a rebuilt version replaces its image, and older version tags are removed once a newer stable release is out.
+- `Fix` A record with a misplaced backslash in a tag value, wrongly typed `meta` or `events` data, or a timestamp outside 1678–2262 is skipped with a warning instead of breaking the whole write batch; the run is rated failed.
+- `Fix` An empty `INFLUXDB_URL`, `QUESTDB_URL`, `QUESTDB_TABLE`, `EVENTS_TABLE` or `CROWDSEC_LAPI_CREDENTIALS_PATH` falls back to the default, and URLs with a query, fragment, user info or malformed IPv6 address are rejected at startup.
+- `Fix` `local_api_credentials.yaml` is read correctly when it contains nested `url`, `login` or `password` keys or quoted values, and a blank LAPI URL is rejected.
+- `Fix` `KEY="value" # note` in `settings.env` is read without quotes and comment, and an event meta value of `null` is no longer exported as `None`.
+- `Fix` A heartbeat that cannot be written now fails the run.
+
+<details markdown="1">
+<summary>Previous versions...</summary>
+
 ## [1.0.3] - 2026-11-20
 
 - `Changed` **Breaking:** Invalid `INFLUXDB_PORT`, `QUESTDB_PORT`, `CROWDSEC_ALERT_LIMIT` or `EVENTS_ENABLED` values now abort startup with a `Config Error` instead of silently falling back to the default. `INFLUXDB_URL` must be a bare host name, like `QUESTDB_URL`.
@@ -10,9 +29,6 @@
 - `Fix` The event export validates alert IDs before fetching missing event details, like the alert export.
 - `Fix` A non-integer `events_count` in a LAPI alert no longer invalidates the whole write batch; the field is left out for that point and the rest is exported.
 - `Security` Error responses from InfluxDB and QuestDB are cut to 300 characters in the log.
-
-<details markdown="1">
-<summary>Previous versions...</summary>
 
 ## [1.0.2] - 2026-11-19
 

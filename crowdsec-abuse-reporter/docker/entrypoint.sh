@@ -301,22 +301,23 @@ resolve_run_interval_seconds() {
     echo "${interval}"
 }
 
+# Loop timing and health limits are internal; settings files written for older
+# releases may still carry these, so name them once instead of ignoring them silently.
+for removed_setting in HEALTHCHECK_MAX_AGE_SECONDS API_HEARTBEAT_MAX_AGE_SECONDS \
+    METRICS_HEARTBEAT_MAX_AGE_SECONDS API_HEARTBEAT_INTERVAL METRICS_INTERVAL; do
+    if [ -n "${!removed_setting:-}" ]; then
+        log WARNING entrypoint "${removed_setting} is no longer supported and is ignored; remove it from your settings"
+    fi
+done
+
 if [ "${RUN_ONCE:-false}" = "true" ]; then
     run_once "$@"
     exit $?
 fi
 
-API_HEARTBEAT_INTERVAL="${API_HEARTBEAT_INTERVAL:-300}"
-require_positive_integer "API_HEARTBEAT_INTERVAL" "${API_HEARTBEAT_INTERVAL}"
-
-if [ -n "${METRICS_BACKEND:-}" ] && [ "${METRICS_BACKEND}" != "none" ]; then
-    METRICS_INTERVAL="${METRICS_INTERVAL:-60}"
-    require_positive_integer "METRICS_INTERVAL" "${METRICS_INTERVAL}"
-    # Optional: an explicit value replaces the limit derived below.
-    if [ -n "${METRICS_HEARTBEAT_MAX_AGE_SECONDS:-}" ]; then
-        require_positive_integer "METRICS_HEARTBEAT_MAX_AGE_SECONDS" "${METRICS_HEARTBEAT_MAX_AGE_SECONDS}"
-    fi
-fi
+# Fixed loop timing; the health limits below are derived from these values.
+readonly API_HEARTBEAT_SECONDS=300
+readonly METRICS_SNAPSHOT_SECONDS=60
 
 RUN_INTERVAL_SECONDS="$(resolve_run_interval_seconds)"
 
@@ -329,38 +330,25 @@ if [ "${max_jitter}" -gt 300 ]; then
 fi
 
 # Health limits the HEALTHCHECK reads, derived once from the schedule so it
-# never needs arithmetic on config values; an explicit *_MAX_AGE_SECONDS wins.
+# never needs arithmetic on config values.
 # Format: "<main> <LAPI> <metrics>" seconds, metrics 0 when the backend is off.
-main_max="${HEALTHCHECK_MAX_AGE_SECONDS:-}"
-if [ -n "${main_max}" ]; then
-    require_positive_integer "HEALTHCHECK_MAX_AGE_SECONDS" "${main_max}"
-else
-    main_max=$(( interval_s + max_jitter + 7200 ))
-fi
-api_max="${API_HEARTBEAT_MAX_AGE_SECONDS:-}"
-if [ -n "${api_max}" ]; then
-    require_positive_integer "API_HEARTBEAT_MAX_AGE_SECONDS" "${api_max}"
-else
-    api_max=$(( 10#${API_HEARTBEAT_INTERVAL} + 400 ))
-fi
+main_max=$(( interval_s + max_jitter + 7200 ))
+api_max=$(( API_HEARTBEAT_SECONDS + 400 ))
 metrics_max=0
 if [ -n "${METRICS_BACKEND:-}" ] && [ "${METRICS_BACKEND}" != "none" ]; then
-    metrics_max="${METRICS_HEARTBEAT_MAX_AGE_SECONDS:-}"
-    if [ -z "${metrics_max}" ]; then
-        metrics_max=$(( 10 * 10#${METRICS_INTERVAL} + 300 ))
-    fi
+    metrics_max=$(( 10 * METRICS_SNAPSHOT_SECONDS + 300 ))
 fi
 # Atomic replace: the HEALTHCHECK must never read a half-written file.
-printf '%d %d %d\n' "$(( 10#${main_max} ))" "$(( 10#${api_max} ))" "$(( 10#${metrics_max} ))" \
+printf '%d %d %d\n' "${main_max}" "${api_max}" "${metrics_max}" \
     > "${HEALTH_LIMITS_FILE}.tmp"
 mv -f "${HEALTH_LIMITS_FILE}.tmp" "${HEALTH_LIMITS_FILE}"
 
-# Background LAPI heartbeat loop — runs every API_HEARTBEAT_INTERVAL seconds.
+# Background LAPI heartbeat loop — runs every API_HEARTBEAT_SECONDS seconds.
 # Updates /data/api_heartbeat on success so the Docker
 # HEALTHCHECK can detect a prolonged LAPI outage between main processing runs.
 # A failing python call is tolerated; only the loop itself ending is fatal.
 _api_heartbeat_loop() {
-    local interval="${API_HEARTBEAT_INTERVAL}"
+    local interval="${API_HEARTBEAT_SECONDS}"
     log INFO heartbeat "Starting LAPI heartbeat loop (interval: ${interval}s)"
     while true; do
         python -m app.heartbeat \
@@ -374,7 +362,7 @@ _register_helper "LAPI heartbeat" "$!" "${API_PID_FILE}"
 # Touches a tmpfs file after each successful snapshot; the HEALTHCHECK reads its
 # age, so a backend outage only turns the container unhealthy (no restart).
 metrics_loop() {
-    local interval="${METRICS_INTERVAL}"
+    local interval="${METRICS_SNAPSHOT_SECONDS}"
     log INFO metrics "Starting metrics loop (interval: ${interval}s)"
     while true; do
         if METRICS_ONLY=true python run.py; then

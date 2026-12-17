@@ -6,7 +6,8 @@
 
 """Fail when the deliberately duplicated code of the two tools drifts apart.
 
-The tools share no package, so these blocks are copies. Comparing the AST
+These blocks are deliberate copies (banner, version, the `settings.env` parser and the
+downsampling constants), not code from a shared package. Comparing the AST
 ignores comments, formatting and docstrings, not behavior.
 """
 
@@ -20,78 +21,18 @@ METRICS = ROOT / "crowdsec-metrics-exporter" / "app"
 
 # (abuse-reporter file, exporter file, names that must be identical)
 SHARED = (
-    (
-        "logger.py",
-        "logger.py",
-        (
-            "format_timestamp",
-            "_STDERR_LEVELS",
-            "_sanitize_log_message",
-            "_format_line",
-            "_write_line",
-            "_AppLogFormatter",
-            "_SplitStreamHandler",
-            "setup_logging",
-        ),
-    ),
     ("banner.py", "banner.py", ("print_banner",)),
     ("version.py", "version.py", ("_version_from_pyproject", "VERSION", "GIT_SHA")),
     (
-        "crowdsec.py",
-        "crowdsec.py",
+        "config.py",
+        "config.py",
         (
-            "LAPI_CREDENTIALS_HINT",
-            "_RETRY_STATUS_CODES",
-            "_LAPI_MAX_ATTEMPTS",
-            "_read_lapi_credentials_file",
-            "_resolve_lapi_credentials",
-            "_get_lapi_base_url",
-            "_build_lapi_client",
-            "_format_lapi_auth_hint",
-            "_auth_rejected",
-            "_request_with_retry",
-            "_get_lapi_token",
-        ),
-    ),
-    (
-        "metrics.py",
-        "questdb.py",
-        (
-            "REQUIRED_QUESTDB_MAJOR",
-            "_BUILD_VERSION",
-            "_RETRY_BACKOFF_SECONDS",
-            "_VERIFY_POLLS",
-            "_VERIFY_INTERVAL_SECONDS",
-            "_VERSION_RESULT",
-            "_GATE_RESULTS",
-            "_questdb_url",
-            "_questdb_auth",
-            "_quote_ident",
-            "_quote_literal",
-            "_query_exec",
-            "_run_exec",
-            "ensure_questdb_ttl",
-            "RollupSpec",
-            "DownsamplingStatus",
-            "DownsamplingResult",
-            "questdb_rollup_view_name",
-            "_table_columns",
-            "_rollup_ddl",
-            "_PENDING_RUNS",
-            "_PENDING_WARN_AFTER",
-            "_rollup_status_rows",
-            "questdb_rollup_baseline",
-            "_rollup_pending",
-            "_rollup_is_current",
-            "_publish_downsampling_state",
-            "_unchanged",
-            "ensure_questdb_downsampling",
-            "apply_questdb_retention",
-            "_verify_dedup",
-            "_provision_table",
-            "ensure_questdb_table",
-            "_parse_questdb_version",
-            "ensure_questdb_version",
+            "_parse_env_line",
+            "load_settings_env",
+            "QUESTDB_DOWNSAMPLING_PROFILES",
+            "QUESTDB_DOWNSAMPLING_SCHEMA_VERSION",
+            "QUESTDB_DOWNSAMPLING_STATE_TABLE",
+            "QUESTDB_DOWNSAMPLING_DISABLED_PROFILE",
         ),
     ),
 )

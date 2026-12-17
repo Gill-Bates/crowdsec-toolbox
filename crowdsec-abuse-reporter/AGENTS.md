@@ -25,9 +25,9 @@ losing them.
 | `data/abuse_alerts.db` | Default SQLite store for direct host runs |
 | `.gitignore` | Excludes `/data/` only (the repo-root `.gitignore` covers `*.db*`, `settings*.env`, `BUILD_INFO`) |
 
-Runtime deps (dnspython, geoip2, httpx, pinned) are the
+Runtime deps (dnspython, pinned; `geoip2` comes with `gillbates-geoip`, `httpx2` with the `gillbates-*` clients) are the
 `default` group in this tool's own `pyproject.toml`; the `dev` group adds
-pytest, ruff and `jsonschema` (X-ARF schema tests only, never in the image).
+pytest, ruff, `httpx2` (mock transports in tests) and `jsonschema` (X-ARF schema tests only, never in the image).
 There is no `requirements.txt` and no root manifest.
 
 ## Subdirectories
@@ -42,12 +42,14 @@ There is no `requirements.txt` and no root manifest.
 ## For AI Agents
 
 ### Working In This Directory
-- Python 3.14+ only. Modern idioms: `pathlib`, `|` unions, `StrEnum`,
+- Python `>=3.14,<3.15` only. Modern idioms: `pathlib`, `|` unions, `StrEnum`,
   `typing.Self`, timezone-aware datetimes. No `typing.Optional`, no `os.path`,
   no pre-3.14 compatibility shims.
 - Scope changes to this project. Do not refactor across the toolbox and do not
-  extract shared packages — `logger.py`, `config.py` and friends are duplicated
-  across projects on purpose so each stays independently deployable.
+  extract further shared packages — `config.py` and friends are duplicated
+  across projects on purpose so each stays independently deployable. Shared logging, LAPI, SMTP,
+  GeoIP, InfluxDB, QuestDB and shutdown behavior comes from external `gillbates-*` packages
+  listed in the repository-root `AGENTS.md`.
 - Comments and docstrings in English; user-facing strings are frequently German
   and must keep their wording and non-ASCII characters.
 - `docker/settings.env.example` is the single tracked template and must list
@@ -99,7 +101,7 @@ Common Patterns). Do not narrow that ignore or add new findings.
 - Every outbound HTTP, DNS and SMTP call carries an explicit timeout.
 - Exit codes: `0` normal (per-report DNS/send failures still exit 0), `1` hard
   failure (config, GeoIP cold start, DB init, LAPI fetch, database errors,
-  metrics lost, QuestDB not 10.x, QuestDB dedup gate or TTL failed, outbox saturation),
+  metrics lost, QuestDB older than 10, QuestDB dedup gate or TTL failed, outbox saturation),
   `130` interrupted. The entrypoint only refreshes `/data/heartbeat` on exit 0;
   a helper loop dying makes the entrypoint itself exit 1 (see `docker/AGENTS.md`).
 
@@ -116,10 +118,13 @@ the database history when migrating to avoid sending reports twice.
 - `../crowdsec-metrics-exporter/` — sibling tool; shares no code or runtime
 
 ### External
-- `httpx` — CrowdSec LAPI and public-IP detection
+- `gillbates-crowdsec-lapi-client` — CrowdSec LAPI client (credentials file, watcher login, retries, escalating alert fetch, detail enrichment); brings `httpx2`
 - `dnspython` — Abusix abuse-contact lookups and resolver control
-- `geoip2` / `maxminddb` — GeoLite2 City and ASN enrichment
-- stdlib `sqlite3`, `smtplib`, `email` — storage and report delivery; `settings.env` is
-  loaded by a small stdlib parser in `config.py` (no third-party dependency)
+- `gillbates-public-ip` — public-IP detection (reporting identity and `AUTOWHITELIST`)
+- `gillbates-geoip` (brings `geoip2` / `maxminddb`) — GeoLite2 City and ASN download and enrichment
+- `gillbates-smtp-client` — report delivery (SMTP transport, retry policy, MIME skeleton)
+- `gillbates-influxdb-client`, `gillbates-questdb-client` — InfluxDB 2.x and QuestDB writes, QuestDB gates, TTL and rollup retention
+- `gillbates-logging` — logging core and startup banner; `gillbates-shutdown-handler` — SIGINT/SIGTERM handling
+- stdlib `sqlite3` — storage; `settings.env` is loaded by a small stdlib parser in `config.py` (no third-party dependency)
 
 <!-- MANUAL: Any manually added notes below this line are preserved on regeneration -->
