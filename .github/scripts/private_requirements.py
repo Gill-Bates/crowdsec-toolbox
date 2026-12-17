@@ -28,7 +28,8 @@ def normalize(name: str) -> str:
 
 def read_dependencies(pyproject: Path) -> list[str]:
     with pyproject.open("rb") as handle:
-        return list(tomllib.load(handle)["project"].get("dependencies", []))
+        # A manifest without a [project] table, such as the docs one, declares no runtime requirements.
+        return list(tomllib.load(handle).get("project", {}).get("dependencies", []))
 
 
 def requirement_name(requirement: str) -> str:

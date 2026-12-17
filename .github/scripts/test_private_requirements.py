@@ -38,6 +38,14 @@ class RequirementTests(unittest.TestCase):
         self.assertEqual(reqs.private_union([one, two]), ["Gillbates_Extra==1", GEOIP, LOGGING])
         self.assertEqual(reqs.public_requirements([one, two]), ["dnspython==2.8.0"])
 
+    def test_a_manifest_without_a_project_table_declares_nothing(self):
+        one = write_pyproject(self.root, "one", [GEOIP, "dnspython==2.8.0"])
+        docs = self.root / "docs" / "pyproject.toml"
+        docs.parent.mkdir()
+        docs.write_text('[dependency-groups]\ndefault = ["zensical==0.1.0"]\n', encoding="utf-8")
+        self.assertEqual(reqs.private_union([docs, one]), [GEOIP])
+        self.assertEqual(reqs.public_requirements([docs, one]), ["dnspython==2.8.0"])
+
     def test_the_same_package_pinned_differently_fails(self):
         one = write_pyproject(self.root, "one", [GEOIP])
         two = write_pyproject(self.root, "two", [GEOIP.replace("v0.15.1", "v0.16.0")])
