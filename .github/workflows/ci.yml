@@ -178,7 +178,6 @@ jobs:
       # Exact release plus its published sha256 keeps workflow lint repeatable.
       - name: Install actionlint
         env:
-          # renovate: datasource=github-releases depName=rhysd/actionlint
           ACTIONLINT_VERSION: "1.7.12"
           ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         run: |
@@ -215,7 +214,6 @@ jobs:
       # injection and over-broad permissions. Reads .github/zizmor.yml.
       - name: Install zizmor
         env:
-          # renovate: datasource=pypi depName=zizmor
           ZIZMOR_VERSION: "1.32.0"
         run: |
           set -euo pipefail

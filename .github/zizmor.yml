@@ -13,3 +13,8 @@ rules:
   dangerous-triggers:
     ignore:
       - docs-build.yml
+  # The source secret scan installs the newest Trivy on purpose, like the image and docs
+  # scans, so scanner rules and fixes arrive without a manual bump.
+  unpinned-tools:
+    ignore:
+      - ci.yml:386
