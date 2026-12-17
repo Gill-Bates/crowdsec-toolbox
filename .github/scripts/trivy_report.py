@@ -33,7 +33,7 @@ SCOPE_LINE = (
 )
 # Trivy log lines that mean the scan gated on nothing or on stale rules.
 FORBIDDEN_LOG_LINES = ("No enabled scanners found", "Falling back to embedded checks")
-# Logged by Trivy (pkg/commands/artifact/run.go, v0.70.0) only when the secret scanner is on.
+# Logged by Trivy (pkg/commands/artifact/run.go, checked on v0.77.0) only when the secret scanner is on.
 SCANNER_ENABLED_LOG_LINE = "Secret scanning is enabled"
 SCAN_EVIDENCE_NOTE = (
     "Secret-scan evidence is limited to the enabled-scanner log and a non-empty input; "

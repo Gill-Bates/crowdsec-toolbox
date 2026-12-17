@@ -385,8 +385,7 @@ jobs:
         # Pinned to an immutable commit SHA, see GHSA-69fq-xp46-6x23.
         uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
         with:
-          # renovate: datasource=github-releases depName=aquasecurity/trivy
-          version: v0.70.0
+          version: 'latest'
           cache: true
 
       # Exit 0 even with findings: the verdict comes from the report in the next step, and

@@ -57,6 +57,7 @@ RUN apt-get update && apt-get upgrade -y \
 
 # Only the stripped wheels from libs are installed (no git, compiler or token here); release.yml
 # expects them at /tmp/libs-wheels in direct_url.json. `--group` needs pip >= 25.1.
+# pip is removed at the end: its bundled SBOM makes Trivy report setuptools 70.3.0 (CVE-2025-47273).
 RUN --mount=type=bind,source=crowdsec-metrics-exporter/pyproject.toml,target=/tmp/pyproject.toml \
     --mount=type=bind,from=libs,source=/wheels,target=/tmp/libs-wheels \
     set -eu; \
@@ -66,7 +67,8 @@ RUN --mount=type=bind,source=crowdsec-metrics-exporter/pyproject.toml,target=/tm
     pip check; \
     python -c 'import importlib, pathlib; [importlib.import_module(w.name.split("-")[0]) for w in pathlib.Path("/tmp/libs-wheels").glob("gillbates_*.whl")]'; \
     find /usr/local/lib -type d -name __pycache__ -path "*/gillbates_*" -prune -exec rm -rf {} +; \
-    rm -f /tmp/requirements.txt
+    rm -f /tmp/requirements.txt; \
+    python -m pip uninstall -y pip
 # Copy only the runtime files required by the application. Secrets and
 # mutable state (settings.env, the heartbeat file) stay outside the image, in
 # the environment and on the tmpfs respectively.
