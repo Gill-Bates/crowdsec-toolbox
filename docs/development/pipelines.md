@@ -216,8 +216,8 @@ tagged commit in parallel to the build; nothing is published unless both succeed
 `build` runs on **native** runners rather than QEMU, because these images
 install apt packages and fetch two GeoLite2 databases, all of which emulate
 poorly. Each image is smoke-tested before it can become part of a manifest: the
-runtime imports must resolve inside the image, `pip check` must pass, and the
-entrypoint must be present and executable. A further step pipes
+runtime imports must resolve inside the image and the entrypoint must be present
+and executable. The Dockerfile runs `pip check` before it removes pip. A further step pipes
 `.github/scripts/check_private_packages.py` into the image and runs it in `tree`
 mode with `--require-stripped` over `site-packages`: every `gillbates-*` package
 must consist of compiled, stripped modules, the re-export `__init__.py` stubs,

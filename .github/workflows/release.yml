@@ -270,7 +270,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.tool }}-${{ matrix.arch }}
 
       # Cheap but real: proves the `default` dependency group actually resolved
-      # inside the image and that the entrypoint is present and executable. A
+      # inside the image (pip is removed there; the Dockerfile ran `pip check` before)
+      # and that the entrypoint is present and executable. A
       # missing runtime dependency would otherwise only surface on the first
       # container start in production. The application itself is not imported,
       # because importing app.config has side effects and exits on absent
@@ -287,7 +288,6 @@ jobs:
             *) echo "ERROR: no smoke-test imports defined for $TOOL"; exit 1 ;;
           esac
           docker run --rm --entrypoint python "$IMAGE" -c "import ${imports}; print('imports ok')"
-          docker run --rm --entrypoint pip "$IMAGE" check
           docker run --rm --entrypoint test "$IMAGE" -x /app/entrypoint.sh
           echo "Reported version:"
           docker run --rm --entrypoint printenv "$IMAGE" APP_VERSION GIT_SHA
