@@ -129,7 +129,7 @@ resolver and no public fallback.
 
 | Variable | Default | Description |
 |---|---|---|
-| `DB_RETENTION_DAYS` | unset: the `QUESTDB_TTL` in days with `METRICS_BACKEND=questdb` (at least 30), otherwise `365` | Age in days after which report details are deleted; `0` disables cleanup. The keys of handled reports are kept permanently, see [Retention](delivery.md#retention-keeps-the-guarantee) |
+| `DB_RETENTION_DAYS` | unset: the `QUESTDB_TTL` in days with `METRICS_BACKEND=questdb` (at least 30), otherwise `365` | Age in days after which report details are deleted; `0` disables cleanup. The keys of handled reports are kept permanently, see [Retention](delivery.md#how-long-handled-bans-are-remembered) |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
 
 The age at which a crashed `pending` claim is reaped is not a setting: it is twice the longest time

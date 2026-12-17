@@ -4,12 +4,14 @@
 # docs
 
 ## Purpose
-Sources of the central CrowdSec Toolbox documentation site, built with Zensical
+Sources of the central CrowdSec Toolbox **user documentation**, built with Zensical
 and deployed to GitHub Pages
-(https://gill-bates.github.io/crowdsec-toolbox/). This is the one place in the
-repository where the two otherwise independent tools are documented together:
-shared concerns (metrics backends, health checks, security model, dashboards)
-live in `reference/`, while per-tool behaviour stays in `abuse-reporter/` and
+(https://gill-bates.github.io/crowdsec-toolbox/). The readers install, configure and
+operate the tools; they do not change the code. Write for them: tasks, settings and
+symptoms, not internal design, class or function names, tests or pipelines. This is
+the one place in the repository where the two otherwise independent tools are
+documented together: shared concerns (metrics backends, health checks, security,
+dashboards) live in `reference/`, while per-tool behaviour stays in `abuse-reporter/` and
 `metrics-exporter/`.
 
 Zensical runs from the repository root: `docs_dir = "docs"` and the site is
@@ -20,7 +22,7 @@ written to `site/` there.
 |------|-------------|
 | `../zensical.toml` | Zensical config: site metadata, light/dark palette (custom teal/indigo colours from `extra.css`), navigation, plugins and Markdown extensions; built with `--strict --clean` in CI |
 | `index.md` | Landing page: what the toolbox is, per-tool cards, the at-a-glance comparison table, quick start |
-| `troubleshooting.md` | Symptom-driven fixes across both tools, grouped by subsystem (container start, LAPI, DNS, mail, backends, Grafana, GeoIP, development) |
+| `troubleshooting.md` | Symptom-driven fixes across both tools, grouped by subsystem (container start, LAPI, DNS, mail, backends, Grafana, GeoIP) |
 | `stylesheets/extra.css` | Theme tokens (`--cst-*` per colour scheme mapped onto Material's variables), landing-page hero, card and flow grids; the logo light/dark switch is done in `index.md` markup |
 
 ## Subdirectories
@@ -30,11 +32,13 @@ written to `site/` there.
 | `abuse-reporter/` | Per-tool pages: overview, configuration, delivery guarantees, GeoIP |
 | `metrics-exporter/` | Per-tool pages: overview, configuration, per-event export |
 | `reference/` | Cross-tool reference: metrics backends, Grafana dashboards, health checks, security model |
-| `development/` | Setup, testing, build pipelines, design system |
+| `development/` | Maintainer pages (setup, testing, build pipelines, design system). Excluded from the site through `exclude_docs`; do not link to them from user pages |
 
 ## For AI Agents
 
 ### Working In This Directory
+- Keep architecture, test and pipeline content out of the user pages; it belongs in the
+  `AGENTS.md` files or in `development/`.
 - Every new page must be added to the `nav` in `../zensical.toml`; the strict build fails on
   broken links and on a page missing from the nav.
 - `docs/license.md` is generated in CI from the root `LICENSE`; do not create or

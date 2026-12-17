@@ -272,7 +272,7 @@ non-country codes `AP`/`ZZ` display as 🌐 by design.
 
 The basemap is Esri's Dark Gray Canvas, so the browser must reach
 `services.arcgisonline.com`. It staying dark in Grafana's light theme is a known
-tradeoff — see [Grafana Dashboards](reference/dashboards.md#the-map-basemap).
+tradeoff — see [Grafana Dashboards](reference/dashboards.md#the-map).
 
 ## GeoIP
 
