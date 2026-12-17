@@ -68,18 +68,9 @@ cp docker/settings.env.example settings.env
 python main.py
 ```
 
-!!! note "`setup.conf` is not a pure setup script"
-    The root `setup.conf` holds these venv lines (production section) next to the
-    `docker buildx build ... --push` commands, so running or sourcing the whole
-    file builds and pushes the images. Run only the venv lines.
-
-    The venv path deviates from its sibling: `/opt/jobs/crowdsec_influx` with
-    `bin/activate`, not `.venv/bin/activate`.
-
-!!! warning "Importing the exporter's config has side effects"
-    `app.config` calls its own settings loader at import time with
-    `override=True`, so for this tool `settings.env` wins over an existing
-    environment variable — the opposite of the abuse reporter's precedence.
+!!! warning "Settings precedence differs between the tools"
+    For the metrics exporter, a value in `settings.env` wins over an existing
+    environment variable. The abuse reporter does the opposite: the environment wins.
 
 ## Scheduling a host run
 

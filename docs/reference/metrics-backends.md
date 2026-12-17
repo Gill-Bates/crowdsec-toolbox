@@ -18,18 +18,14 @@ Both backends receive the same InfluxDB Line Protocol payload over HTTP(S).
 QuestDB accepts it on its own `/write` ILP endpoint and auto-creates the target
 table and columns on first write.
 
-!!! note "One HTTP client, two backends"
-    The exporter's HTTP traffic runs through the shared `gillbates-*` client packages. The InfluxDB write goes through the
-    shared `gillbates-influxdb-client` package with a hardened TLS context
-    (TLS 1.2 to 1.3 and the configured cipher list); the QuestDB write goes
-    through `gillbates-questdb-client` without that hardening, since QuestDB's
-    endpoint has no equivalent cipher or TLS-version requirement. The InfluxDB
-    write makes one attempt per batch, sends at most 5000 lines per request and
-    counts only HTTP 204 as stored; any other answer fails the run. An alert or
-    event whose tag value has a backslash before a separator or at its end
-    cannot be stored in line protocol; it is skipped with a warning and the run
-    exits 1. The abuse reporter instead replaces such a backslash in a tag value
-    or measurement name with `/`, so the point is kept.
+Write behaviour you will notice:
+
+- The InfluxDB write uses TLS 1.2 to 1.3 with the configured cipher list, sends at
+  most 5000 lines per request and counts only HTTP 204 as stored. Any other answer
+  fails the run.
+- A tag value with a backslash before a separator or at its end cannot be stored in
+  line protocol. The exporter skips that alert or event with a warning and exits
+  `1`. The abuse reporter replaces such a backslash with `/` and keeps the point.
 
 ## Point schema
 
