@@ -26,7 +26,8 @@
 # ci.yml gates main; this workflow gates tags, and a tag can be pushed from any
 # commit. The meta job therefore re-establishes what a tag alone cannot prove, and the
 # gate job runs ci.yml on the tagged commit before the build starts, so no image is
-# built or pushed unless lint, tests and manifest invariants passed.
+# built or pushed unless lint, tests and manifest invariants passed. The gate also builds the
+# gillbates wheels once per architecture; the images take exactly those wheels.
 #
 
 name: Release
@@ -241,10 +242,13 @@ jobs:
           TOOL: ${{ matrix.tool }}
         run: echo "name=crowdsec-${TOOL}" >> "$GITHUB_OUTPUT"
 
-      - name: Require the private-repository token
-        env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: ': "${RELEASE_TOKEN:?Missing RELEASE_TOKEN secret}"'
+      # The wheels the gate's check legs tested, built once in this run for this architecture
+      # (ci.yml job `wheels`, same commit). The image build never builds or fetches them itself.
+      - name: Download the tested wheels
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: wheels-${{ matrix.arch }}
+          path: ${{ runner.temp }}/wheels
 
       # Build context is the repository root: each Dockerfile bind-mounts its own
       # tool's pyproject.toml and COPYs repo-relative paths, and the neighbouring
@@ -260,9 +264,9 @@ jobs:
           push: false
           provenance: false
           tags: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
-          # BuildKit secret for the private python-libraries install; not an ARG or ENV.
-          secrets: |
-            python_libraries_token=${{ secrets.RELEASE_TOKEN }}
+          # Replaces the empty `wheels` stage of the Dockerfile; the build holds no token.
+          build-contexts: |
+            wheels=${{ runner.temp }}/wheels
           build-args: |
             APP_VERSION=${{ needs.meta.outputs.version }}
             GIT_SHA=${{ github.sha }}

@@ -34,8 +34,8 @@ to send abuse reports, the exporter to send time-series metrics, or run both.
     ---
 
     Turns CrowdSec bans into X-ARF v4.2.0 reports. It enriches source IPs with GeoIP,
-    resolves the responsible abuse contact through Abusix DNS, and records each
-    `(AlertId, IPAddress)` pair in SQLite so it is reported at most once.
+    resolves the responsible abuse contact through Abusix DNS, and reports each
+    ban at most once.
 
     `X-ARF v4.2.0` · `GeoIP enrichment` · `At-most-once delivery`
 
@@ -46,8 +46,7 @@ to send abuse reports, the exporter to send time-series metrics, or run both.
     ---
 
     Reads alerts behind active decisions from the CrowdSec Local API and writes
-    them to InfluxDB 2.x or QuestDB. Both backends deduplicate repeated exports;
-    the exporter keeps no persistent local state.
+    them to InfluxDB 2.x or QuestDB. Repeated exports never create duplicate rows.
 
     `InfluxDB 2.x` · `QuestDB 10+` · `Backend deduplication`
 
@@ -73,10 +72,9 @@ to send abuse reports, the exporter to send time-series metrics, or run both.
 
 -   :material-check-decagram:{ .cst-feature-icon } **Reliable Processing**
 
-    The reporter uses an at-most-once claim protocol; the exporter relies on
-    backend deduplication for repeated points.
+    A ban is reported at most once, and repeated metric exports never create duplicate rows.
 
-    [Report delivery](abuse-reporter/delivery.md){ .cst-card-link } · [Metric deduplication](reference/metrics-backends.md#deduplication){ .cst-card-link }
+    [Report delivery](abuse-reporter/delivery.md){ .cst-card-link }
 
 -   :material-shield-check:{ .cst-feature-icon } **Security by Design**
 
@@ -85,29 +83,6 @@ to send abuse reports, the exporter to send time-series metrics, or run both.
 
     [Security model](reference/security.md){ .cst-card-link }
 
-</div>
-
-## Data flow
-
-These ordered paths show which systems each tool reads from and writes to.
-
-<div class="cst-flow-grid">
-  <section class="cst-flow" aria-labelledby="flow-abuse-title">
-    <h3 id="flow-abuse-title">Abuse reporting</h3>
-    <ol class="cst-flow-steps">
-      <li>CrowdSec LAPI</li>
-      <li>Abuse Reporter</li>
-      <li>X-ARF email</li>
-    </ol>
-  </section>
-  <section class="cst-flow" aria-labelledby="flow-metrics-title">
-    <h3 id="flow-metrics-title">Metrics export</h3>
-    <ol class="cst-flow-steps">
-      <li>CrowdSec LAPI</li>
-      <li>Metrics Exporter</li>
-      <li>InfluxDB 2.x / QuestDB</li>
-    </ol>
-  </section>
 </div>
 
 ## At a glance
@@ -119,10 +94,8 @@ These ordered paths show which systems each tool reads from and writes to.
 | **Output** | X-ARF v4.2.0 email to the abuse contact | InfluxDB 2.x or QuestDB 10+ (line protocol over HTTP) |
 | **Enrichment** | GeoIP (GeoLite2 City + ASN) | — |
 | **Contact lookup** | Abusix DNS abuse-contact database | — |
-| **Idempotency** | SQLite, at-most-once per `(AlertId, IPAddress)` | Backend-side deduplication, no local state |
-| **Local state** | SQLite database, heartbeat files | None beyond a heartbeat on tmpfs |
+| **Duplicates** | Each ban is reported at most once | The backend discards repeated points |
 | **Runs as** | Docker container, or cron/host script | Docker container, or cron/host script |
-| **Tests** | pytest suite | pytest suite (pure logic) |
 
 !!! info "Neither tool needs the Docker socket"
     Both reach CrowdSec over the Local API and authenticate with their own
@@ -153,10 +126,10 @@ Import the JSON, choose a QuestDB data source and table, then follow the
 
 - [Getting Started](getting-started/index.md) — shared prerequisites and deployment choices
 - [Metrics Backends](reference/metrics-backends.md) — point schemas, deduplication, and retention
-- [Delivery Guarantees](abuse-reporter/delivery.md) — the report at-most-once contract
+- [Delivery Guarantees](abuse-reporter/delivery.md) — what happens when a send fails or is interrupted
 - [Health Checks](reference/health.md) — what makes each container healthy
-- [Security Model](reference/security.md) — privilege boundaries and secret handling
-- [Build Pipelines](development/pipelines.md) — CI gates and image releases
+- [Security](reference/security.md) — secrets and network access
+- [Troubleshooting](troubleshooting.md) — fixes by symptom
 
 !!! important
     *CrowdSec Toolbox* is an independent community project. It is not affiliated

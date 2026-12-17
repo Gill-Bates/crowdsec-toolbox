@@ -305,18 +305,3 @@ A GeoIP **cold start** with no usable database is a hard failure and exits `1`.
 
 Direct host runs used that layout. After moving to a container deployment the
 directory is leftover and can be deleted.
-
-## Development
-
-### `pip install --group` is not recognised
-
-pip 25.1 or newer is required for PEP 735 groups. Upgrade pip inside the venv.
-
-### `zensical build --strict` fails
-
-Usually a broken internal link, or a new page missing from the `nav` in
-`zensical.toml`. Run the clean strict build from the repository root:
-
-```bash
-zensical build --config-file zensical.toml --strict --clean
-```

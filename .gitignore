@@ -38,6 +38,8 @@ BUILD_INFO
 # Documentation build output. docs/license.md is generated from the root
 # LICENSE by .github/workflows/docs-build.yml.
 site/
+# Locally built gillbates wheels (setup.conf)
+/wheels/
 docs/license.md
 
 # Local agent tooling state

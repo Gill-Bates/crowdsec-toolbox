@@ -4,24 +4,15 @@ Exports CrowdSec ban decisions as time series to InfluxDB 2.x or QuestDB.
 
 ## What it does
 
-It reads the alerts behind the currently active decisions from the CrowdSec Local
-API over HTTP, authenticating as a registered machine
-(`POST /v1/watchers/login`, then `GET /v1/alerts`), and writes the full current
-list to the configured backend on every run.
-
-The backend is selected with `METRICS_BACKEND` (`influxdb2` by default, or
-`questdb`). Both receive the same InfluxDB Line Protocol payload over HTTP(S);
-QuestDB accepts it on its own `/write` endpoint and auto-creates the target table
-and columns on first write.
+On every run it reads the currently active decisions from the CrowdSec Local API
+and writes the full list to your backend. Choose the backend with `METRICS_BACKEND`:
+`influxdb2` (the default) or `questdb`. QuestDB creates the table on the first write.
 
 ## No local state
 
-The exporter keeps no database, no watermark and no persistent volume. Both
-backends deduplicate, so re-sending data that is already stored is a no-op.
-
-That is what makes a failed run need no special handling: the next run sends the
-same data again and the result is identical. See
-[Metrics Backends](../reference/metrics-backends.md#deduplication).
+The exporter keeps no database and no persistent volume. Both backends discard
+repeated points, so a failed run needs no special handling: the next run sends the
+same data again. See [Metrics Backends](../reference/metrics-backends.md#deduplication).
 
 ## Requirements
 
@@ -30,7 +21,7 @@ same data again and the result is identical. See
 - An InfluxDB 2.x write endpoint, or a **QuestDB 10 or newer** instance with
   ILP-over-HTTP enabled (default port `9000`); other QuestDB versions are
   rejected at startup with exit `1`
-- Python 3.14+ with the `default` dependency group and the `[project].dependencies` (the `gillbates-*` packages) of `crowdsec-metrics-exporter/pyproject.toml` installed, see [Installation](../getting-started/installation.md#crowdsec-metrics-exporter)
+- For a host run, Python 3.14 or newer; see [Installation](../getting-started/installation.md#crowdsec-metrics-exporter)
 
 ## Exit codes
 
@@ -39,8 +30,7 @@ same data again and the result is identical. See
 | `0` | Success, including a run that found nothing new to export |
 | `1` | The LAPI fetch or a backend write failed (including a rejected TLS handshake); for QuestDB, the server is older than QuestDB 10 (nothing is written), the deduplication gate could not be verified (nothing is written) or a configured `QUESTDB_TTL` could not be set (the data is kept and not sent again); or the data is incomplete: event details could not be fetched, the alert fetch hit its ceiling, an alert or event has no usable timestamp, or an alert or decision has a missing or invalid `id` and was skipped. Valid records are still exported, but the heartbeat is not refreshed. An invalid timeout setting also exits `1` with a `Config Error` before any fetch |
 
-`main()` returns the code and `__main__` passes it to `sys.exit()`, so cron and
-the container health check can both detect a failed run.
+Cron and the container health check both see this exit code.
 
 ## Two export passes
 
@@ -58,43 +48,17 @@ and the run exits `1` when either failed.
 
 ## Known limitations
 
-!!! warning "`get_abuse_contact()` is a stub"
-    It returns the constant placeholder `abuse@example.com` for every IP, and
-    that value is written into every InfluxDB point as `abuse_email`. The field
-    carries no real information — do not build anything on it. Real
-    abuse-contact resolution lives in the
-    [abuse reporter](../abuse-reporter/index.md).
+!!! warning "The `abuse_email` field is a placeholder"
+    The exporter writes the constant `abuse@example.com` into the `abuse_email`
+    field of every point. Do not rely on it. The
+    [abuse reporter](../abuse-reporter/index.md) resolves the real contact.
 
-- The test suite is offline: config parsing, line-protocol escaping,
-  LAPI fetch completeness and the QuestDB deduplication gate against an
-  in-memory fake. A real run still needs a reachable CrowdSec instance and a
-  live backend, so there is no local smoke test and no test may use the network.
 - With `METRICS_BACKEND=influxdb2`, plain HTTP and
-  `INFLUXDB_VALIDATE_CERTIFICATE=false` only log a warning on every run. There
-  is no separate TLS self-test and no prompt: the write itself performs the
-  handshake and exits `1` when it is rejected.
-- The QuestDB backend creates the table with its dedup keys and verifies
-  deduplication *before* the first write of each table (see
-  [Metrics Backends](../reference/metrics-backends.md#questdb)). TTL and the
-  optional downsampling rollup view are declared *afterwards*. A failed TTL
-  exits `1`; the data stays stored and is not sent again. A failed rollup only
-  logs an error and leaves the full raw TTL in place.
-
-## This is the less maintained tool
-
-!!! note "Deliberate deviations from its sibling"
-    The exporter does not follow all of the abuse reporter's conventions, and
-    some differences are load-bearing:
-
-    - Both backends use the shared `gillbates-*` client
-      packages. The InfluxDB write passes a hardened TLS context (TLS 1.2 to
-      1.3, configured ciphers); the QuestDB write has no such hardening.
-    - Importing `app.config` has side effects: it loads `settings.env` at import
-      time with `override=True`, so for this tool the file beats an existing
-      environment variable.
-    - The production venv in the root `setup.conf` lives at
-      `/opt/jobs/crowdsec_influx` and is activated via `bin/activate`, not
-      `.venv/bin/activate`; `setup.conf` documents no cron entry.
+  `INFLUXDB_VALIDATE_CERTIFICATE=false` log a warning on every run. A rejected
+  TLS handshake fails the run with exit `1`.
+- A QuestDB retention (`QUESTDB_TTL`) that cannot be set exits `1`. The data stays
+  stored and is not sent again. A failed downsampling rollup only logs an error and
+  keeps the full retention of the raw table.
 
 ## Documentation
 

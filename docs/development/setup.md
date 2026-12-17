@@ -57,9 +57,9 @@ lets ruff resolve imports across the whole repository in one pass.
 !!! warning "pip 25.1 or newer"
     `pip install --group` is what reads the PEP 735 groups. The `gillbates-*` packages
     sit in `[project].dependencies`, which `--group` does not read, hence the
-    separate editable install above. CI and the Docker builds install them from the pinned git
+    separate editable install above. CI builds them once from the pinned git
     tags of the private `python-libraries` repository with a token (`RELEASE_TOKEN`, see
-    [Pipelines](pipelines.md#secrets)).
+    [Pipelines](pipelines.md#secrets)); the test jobs and the Docker builds install those wheels.
 
 ## Conventions
 

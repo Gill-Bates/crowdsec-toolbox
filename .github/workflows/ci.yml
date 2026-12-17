@@ -1,7 +1,8 @@
 #
 # .github/workflows/ci.yml
 # Purpose: PR and push gate (lint, tests, manifest invariants, Dockerfile and workflow
-#   checks, source secret scan). release.yml calls it as the release gate.
+#   checks, source secret scan, the one build of the gillbates wheels). release.yml calls it as the
+#   release gate and builds its images from the wheels of that run.
 # Related: release.yml (release), docs-build.yml (Pages); docs/development/pipelines.md.
 #
 
@@ -146,6 +147,7 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/test_ci_helpers.py
           python3 .github/scripts/test_check_private_packages.py
+          python3 .github/scripts/test_private_requirements.py
           python3 .github/scripts/test_failure_issue.py
           python3 .github/scripts/test_shared_code.py
           python3 .github/scripts/test_prune_replaced.py
@@ -271,11 +273,75 @@ jobs:
           PROJECT: ${{ matrix.project }}
         run: docker build --check -f "${PROJECT}/docker/Dockerfile" .
 
+  # The gillbates-* wheels are built here once per run and architecture, in the base image family
+  # of the runtime images, and checked for compiled, stripped code. The check legs install them
+  # and release.yml builds its images from them, so the wheels that pass the tests are the wheels
+  # that ship. Native runners: a CI runner wheel is not valid for the Debian image, arm64 needs its own.
+  wheels:
+    name: Wheels (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            platform: linux/arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Before the banner: the helper scripts need the requires-python interpreter.
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - name: Agent banner and job temp directory
+        run: python3 .github/scripts/ci_job_setup.py
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Require the private-repository token
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: ': "${RELEASE_TOKEN:?Missing RELEASE_TOKEN secret (not available to pull requests from forks)}"'
+
+      # The token is a BuildKit secret, never an ARG or ENV. The target exports only the checked
+      # wheels, flat, into the directory uploaded below.
+      - name: Build and check the gillbates wheels
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: .github/docker/Dockerfile.wheels
+          target: export
+          platforms: ${{ matrix.platform }}
+          pull: true
+          push: false
+          provenance: false
+          outputs: type=local,dest=${{ runner.temp }}/wheels
+          secrets: |
+            python_libraries_token=${{ secrets.RELEASE_TOKEN }}
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wheels-${{ matrix.arch }}
+          path: ${{ runner.temp }}/wheels/
+          retention-days: 1
+          if-no-files-found: error
+
   # ruff and pytest are independent, so they run as parallel legs instead of one
   # sequential job. Each leg installs the same environment.
   check:
     name: Check (${{ matrix.check }})
-    needs: discover
+    needs: [discover, wheels]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -300,37 +366,39 @@ jobs:
       - name: Agent banner and job temp directory
         run: python3 .github/scripts/ci_job_setup.py
 
-      # pip >= 25.1 is required for PEP 735 `--group` installs. ruff needs both tools
-      # installed to resolve imports across the repository; pytest runs both suites.
-      # [project].dependencies (gillbates-logging, gillbates-influxdb-client, gillbates-questdb-client, gillbates-smtp-client, gillbates-shutdown-handler and gillbates-geoip, private git dependencies) is not part of a
-      # group, so it is collected into a requirements file. The token reaches git only through
-      # a credential helper that reads it from this step's environment; it is never part of a
-      # URL or written to disk. Every failure (missing token, empty list, install, import) fails
-      # the step.
+      # The wheels of this run's native amd64 leg, the same build the image takes; the other
+      # leg builds the arm64 set for the release.
+      - name: Download wheels
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: wheels-amd64
+          path: ${{ runner.temp }}/wheels
+
+      # pip >= 25.1 is required for PEP 735 `--group` installs. ruff needs both tools installed to
+      # resolve imports across the repository; pytest runs both suites. [project].dependencies is
+      # not part of a group: its gillbates-* entries come from the wheel artifact (no git, no
+      # token), the rest from the index. A failed install or import fails the step.
       - name: Install dependencies
         env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           TOOLS: ${{ join(fromJSON(needs.discover.outputs.tools), ' ') }}
+          WHEELS_DIR: ${{ runner.temp }}/wheels
         run: |
           set -euo pipefail
-          : "${RELEASE_TOKEN:?Missing RELEASE_TOKEN secret (not available to pull requests from forks)}"
           python -m pip install --upgrade "pip>=25.1"
           read -ra projects <<< "$TOOLS"
-          requirements="$RUNNER_TEMP/runtime-requirements.txt"
-          : > "$requirements"
+          manifests=()
           groups=()
           for project in "${projects[@]}"; do
-            python -c 'import sys, tomllib; deps = tomllib.load(open(sys.argv[1], "rb"))["project"]["dependencies"]; deps or sys.exit("no [project].dependencies in " + sys.argv[1]); print(*deps, sep="\n")' "${project}/pyproject.toml" >> "$requirements"
+            manifests+=("${project}/pyproject.toml")
             groups+=(--group "${project}/pyproject.toml:default" --group "${project}/pyproject.toml:dev")
           done
+          requirements="$RUNNER_TEMP/runtime-requirements.txt"
+          python .github/scripts/private_requirements.py public "${manifests[@]}" > "$requirements"
+          python .github/scripts/private_requirements.py private "${manifests[@]}" > /dev/null
           test -s "$requirements"
-          # The empty first helper resets any helper configured on the runner, so only ours answers.
-          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
-          export GIT_CONFIG_KEY_1=credential.helper
-          # shellcheck disable=SC2016 # expanded by git's helper shell at call time, not here
-          export GIT_CONFIG_VALUE_1='!f() { echo username=x-access-token; echo "password=${RELEASE_TOKEN}"; }; f'
-          pip install -r "$requirements" "${groups[@]}"
-          python -c "import gillbates_logging, gillbates_influxdb_client, gillbates_questdb_client, gillbates_smtp_client, gillbates_shutdown_handler, gillbates_geoip"
+          pip install --find-links "$WHEELS_DIR" -r "$requirements" "$WHEELS_DIR"/gillbates_*.whl "${groups[@]}"
+          pip check
+          python -c 'import importlib, pathlib, sys; [importlib.import_module(w.name.split("-")[0]) for w in pathlib.Path(sys.argv[1]).glob("gillbates_*.whl")]' "$WHEELS_DIR"
 
       - name: Run ruff
         if: matrix.check == 'ruff'

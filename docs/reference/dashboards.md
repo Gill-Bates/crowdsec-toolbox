@@ -79,55 +79,25 @@ created can return a SQL error. A custom `EVENTS_TABLE` name must be selected in
 the event-table variable; names that do not end in `_events` require adjusting
 that variable's query.
 
-## Query execution
+## Raw data and rollups
 
-Filtering, grouping, aggregation, ranking, sorting, limits and time bucketing
-are expressed in QuestDB SQL. The “Scenarios by Host” panel uses Grafana's
-Grouping to Matrix only to pivot the already grouped host/scenario result into
-columns; the query has no row cap, so selected hosts are compared completely.
-
-The metrics dashboard's history and detail panels read the raw alert table. The
-retention panel shows the exporter's raw window and rollup-view state so a range
-that exceeds raw retention is visible. The dashboard does not query rollup views;
-detail panels need dimensions such as IP, ASN and coordinates that the rollups
-discard. The panels' time, host, scenario and country filters and aggregations
-still run in QuestDB.
+The history and detail panels of the metrics dashboard read the raw alert table, not
+the rollup views, because they need dimensions such as IP, ASN and coordinates that
+the rollups discard. The retention panel shows the raw window and the rollup state,
+so a time range beyond the raw retention is visible. The "Scenarios by Host" panel
+compares all selected hosts completely.
 
 ## Country flags
 
-Country values render as flag emoji in panels and in the country selector, while
-the filter values remain the original country codes. Unknown values and the
-non-country codes `AP` and `ZZ` display as 🌐.
+Country values appear as flag emoji, while the filters keep the original country
+codes. Unknown values and the non-country codes `AP` and `ZZ` show as 🌐. This needs
+a browser or system font that supports emoji. Both tools require QuestDB 10 or newer.
 
-Rendering requires an emoji-capable browser or system font. The SQL converts
-letters to regional indicators using QuestDB's UTF-16 `substring` offsets (two
-code units per indicator). Both tools require QuestDB 10 or newer. Panel queries apply the
-conversion *after* aggregation so counts and limits stay correct.
+## Colours per host
 
-The selector separates display text from filter values using the
-[QuestDB label/value regex pattern](https://questdb.com/docs/cookbook/integrations/grafana/variable-dropdown/).
+A host keeps the same colour across panels, refreshes and filter changes.
 
-## Colours stay stable per host
+## The map
 
-The map, "Alert History by Host" and "Event History by Scenario" all use
-`palette-classic-by-name`: the colour is derived from the value, so a host keeps
-the same colour across panels, refreshes and filter changes. With plain
-`palette-classic` the colour would follow the position in the result set and shift
-whenever the host set changed.
-
-## The map basemap
-
-The map uses Esri's fixed `World_Dark_Gray_Base` style through the `esri-xyz`
-layer. It stays dark with either Grafana theme. The browser must be able to
-reach `services.arcgisonline.com`; tile URLs use `{z}/{y}/{x}`.
-
-!!! note "The map style is fixed"
-    CARTO's `theme: auto` basemap would follow Grafana's light/dark theme
-    automatically, but now watermarks unauthenticated requests with
-    "API KEY REQUIRED". This dashboard uses Esri's dark tiles, so the map also
-    stays dark in Grafana's light theme.
-
-## File format
-
-The JSON is stored fully expanded with a two-space indent, which is what Grafana
-emits on export, so a round-trip through Grafana produces a reviewable diff.
+The map uses Esri's dark `World_Dark_Gray_Base` tiles and stays dark in Grafana's
+light theme. The browser must be able to reach `services.arcgisonline.com`.

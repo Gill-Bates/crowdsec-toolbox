@@ -277,65 +277,40 @@ after an interrupt.
 
 ## Durability: the outbox
 
-The abuse reporter is the case that needs protecting: by the time a point is
-written the mail has already gone out, and with a backend enabled the report
-details are stored nowhere else.
+With a backend enabled, the abuse reporter keeps the report details only there. A
+mail that has gone out must not lose its metrics point because the backend was down,
+so every point is first written to a local spool in the database file and removed
+once the backend has accepted it. The next run sends what an earlier run could not
+deliver. Sending a point twice is harmless, because the backend discards the repeat.
 
-A report point is therefore appended to a SQLite `metrics_outbox` table **before**
-any network call and removed only once the backend acknowledged it. The flush runs
-at the start of a run (draining what an earlier run could not deliver) and at the
-end (this run's points, oldest first, in one batch).
+Within one run, a failed write is repeated for transport errors and for HTTP 429 and
+5xx, honouring `Retry-After`. Any other 4xx is final: the payload or the credentials
+are wrong, and repeating cannot help. The exporter retries its QuestDB write the same
+way and leaves a batch that still fails for the next run. Its InfluxDB write makes one
+attempt per batch.
 
-!!! note "Replay is safe because it is exactly idempotent"
-    The timestamp is baked into the line by `format_report_line()` and is part of
-    the dedup key set, so re-sending a point the backend already holds collapses onto the same
-    row. There is no need to determine *which* point of a failed batch was
-    rejected — the spool is simply replayed in full.
+### Limits of the spool
 
-The abuse reporter retries a write within a run, so a blip never reaches the spool:
-transport-level failures (a resolver hiccup, a reset connection) and HTTP 429 and 5xx
-are repeated, honouring a `Retry-After` header. The InfluxDB write also retries 408
-and 425, with exponential backoff and jitter; the QuestDB write uses a fixed backoff
-(0.5, 1 and 2 seconds). Any other 4xx is final: the payload or credentials are wrong,
-and repeating it cannot help.
+A long outage must not fill the disk, so the spool is limited by age and by rows. Both
+limits are derived, not configured. The age is 30 days, or the QuestDB retention
+(`QUESTDB_TTL`) when that is shorter. The row limit is 2% of the free space of the
+data volume (at most 128 MiB), between 10 000 and 500 000 rows. The oldest points are
+dropped first.
 
-The exporter retries its QuestDB write the same way and leaves a batch that still
-fails for the next run. Its InfluxDB write makes a single attempt per batch.
+!!! warning "A nearly full spool exits `1`"
+    One unreachable-backend run loses nothing, so it exits `0` and the container
+    stays healthy. Once the spool reaches 90% of its row limit, the run exits `1`,
+    because the next cleanup would start discarding points. The same applies when
+    points were dropped or when both the spool and the backend write fail. The run
+    logs how many points were lost, and the remaining points are still sent.
 
-### Bounds
+Metrics-only snapshots (`METRICS_ONLY=true`) are not spooled. The next snapshot
+replaces them anyway. A failed snapshot exits `1`.
 
-A prolonged outage must not grow the database without limit, so the spool is
-bounded by age and by rows. Both bounds are derived, not configured. The age is
-30 days, shortened to the QuestDB retention (`QUESTDB_TTL`) when that is shorter,
-because older points would expire on arrival. The row bound is 2% of the free
-space of the data volume (at most 128 MiB) divided by the measured size of a
-spooled point, between 10 000 and 500 000 rows. Oldest
-points are dropped first — they are the least useful, and discarding them is
-exactly the outcome that existed before the outbox.
-
-!!! warning "Saturation is the failure worth surfacing"
-    A single unreachable-backend run loses nothing, so it stays exit `0` and the
-    container stays healthy. Once the spool reaches 90% of the row bound the run
-    exits `1`, because the next prune starts discarding points for real. This
-    also applies when the run has nothing to send. If both the spool and the
-    backend write fail, points are lost and the run exits `1`. The same holds
-    when the bounds drop points the backend never acknowledged: that run exits
-    `1` and logs the number of dropped points. The remaining points are still sent.
-
-### The snapshot loop is not spooled
-
-`METRICS_ONLY` snapshots are deliberately excluded. They run every
-60 seconds and write one point per active decision, so spooling
-them during an outage would dominate the database — and the next snapshot
-supersedes them anyway. They still pass the QuestDB dedup gate before writing.
-A failed snapshot, including a failed gate or TTL, exits `1`, which the
-entrypoint's metrics loop logs without touching the heartbeat.
-
-!!! danger "Deduplication is not a delivery guarantee"
-    For the abuse reporter, backend deduplication makes storage idempotent but
-    cannot decide whether a mail may be sent. That decision needs the SQLite
-    claim protocol — see [Delivery Guarantees](../abuse-reporter/delivery.md).
-    The outbox holds points, never pending mails.
+!!! danger "Deduplication does not stop duplicate mails"
+    The backend discarding a repeated row says nothing about whether a mail went out.
+    See [Delivery Guarantees](../abuse-reporter/delivery.md). The spool holds metrics
+    points, never pending mails.
 
 ## Variable reference
 

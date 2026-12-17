@@ -14,11 +14,11 @@ uses the `default` dependency group from this tool's own `pyproject.toml`.
 
 | File | Description |
 |------|-------------|
-| `Dockerfile` | `libs` stage builds the `gillbates-*` wheels and checks them (compiled and stripped only), the runtime stage installs just those wheels; builds the `python:3.14-slim` image and runs as the non-root user `10001:10001` from the start (`USER`), with `tini` as PID 1; no Docker CLI |
+| `Dockerfile` | an empty `wheels` stage is the default of the named build context `wheels` (the tested `gillbates-*` wheels of `ci.yml`, or `./wheels` locally); the runtime stage installs only this tool's wheels from it; builds the `python:3.14-slim` image and runs as the non-root user `10001:10001` from the start (`USER`), with `tini` as PID 1; no Docker CLI |
 | `docker-compose.yml` | Compose service with a tmpfs (`mode=1777`) at `/tmp` for the heartbeat, `restart: always`, no added capabilities; no Docker socket; the only mount is the host's `/etc/hostname` (read-only); scheduling lives in `settings.env` |
 | `entrypoint.sh` | Creates `/tmp/state` as the unprivileged user, runs `main.py` once or periodically, and updates the heartbeat |
 | `settings.env.example` | Container configuration template |
-| `Dockerfile.dockerignore` | BuildKit allowlist for the repo-root build context: only `crowdsec-metrics-exporter/pyproject.toml`, `app/`, `main.py`, `docker/entrypoint.sh` and `.github/scripts/check_private_packages.py` (the `libs` stage's checker) get in; `**/tests/` and `**/AGENTS.md` are excluded explicitly. The root `.dockerignore` is the fallback for legacy builders |
+| `Dockerfile.dockerignore` | BuildKit allowlist for the repo-root build context: only `crowdsec-metrics-exporter/pyproject.toml`, `app/`, `main.py`, `docker/entrypoint.sh` and `.github/scripts/private_requirements.py` (selects this tool's wheels) get in; `**/tests/` and `**/AGENTS.md` are excluded explicitly. The root `.dockerignore` is the fallback for legacy builders |
 
 ## Working in this directory
 

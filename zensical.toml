@@ -14,6 +14,8 @@ extra_css = ["stylesheets/extra.css"]
 exclude_docs = """
 AGENTS.md
 pyproject.toml
+# Maintainer pages are not user documentation and stay out of the site.
+development/
 """
 not_in_nav = "license.md"
 
@@ -40,13 +42,7 @@ nav = [
     { "Grafana Dashboards" = "reference/dashboards.md" },
     { "Health Checks" = "reference/health.md" },
     { "Log Format" = "reference/log-format.md" },
-    { "Security Model" = "reference/security.md" },
-  ] },
-  { "Development" = [
-    { "Setup" = "development/setup.md" },
-    { "Testing" = "development/testing.md" },
-    { "Build Pipelines" = "development/pipelines.md" },
-    { "Design System" = "development/design-system.md" },
+    { "Security" = "reference/security.md" },
   ] },
   { "Troubleshooting" = "troubleshooting.md" },
 ]

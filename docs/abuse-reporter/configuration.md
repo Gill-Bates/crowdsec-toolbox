@@ -12,10 +12,10 @@ Configuration comes from environment variables, optionally backed by a
     `<project root>/settings.env` — for example a gitignored `settings-*.env`
     site profile.
 
-!!! warning "`app/config.py` is the authoritative list"
-    `settings.env.example` has known drift: `CROWDSEC_LAPI_CREDENTIALS_PATH` is
+!!! note "Some variables are missing from `settings.env.example`"
+    The template does not list every variable: `CROWDSEC_LAPI_CREDENTIALS_PATH` is
     supported but appears only as a comment, and `GEOIP_DIR` and `METRICS_ONLY` are
-    not in it. When the two disagree, the code is right.
+    not in it. The tables on this page are complete.
 
 ## CrowdSec LAPI
 
@@ -189,7 +189,7 @@ retries and the spool bounds are built in and adapt to the environment; see
 
 ## Container scheduling
 
-Read by `docker/entrypoint.sh`, not by the application. A direct host run ignores
+Applied by the container only. A direct host run ignores
 them — see [Docker Deployment](../getting-started/docker.md#scheduling).
 
 | Variable | Default | Description |

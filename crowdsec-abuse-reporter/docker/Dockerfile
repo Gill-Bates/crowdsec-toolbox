@@ -1,31 +1,8 @@
 # syntax=docker/dockerfile:1
-# --- Private packages: built as stripped wheels and checked before any layer is kept ---
-FROM python:3.14-slim AS libs
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates git \
-    && rm -rf /var/lib/apt/lists/*
-WORKDIR /build
-COPY crowdsec-abuse-reporter/pyproject.toml ./
-COPY .github/scripts/check_private_packages.py /opt/check_private_packages.py
-# The token is a BuildKit secret, scoped by a credential helper to this RUN; the check runs in
-# the same RUN, so no unchecked layer is cached.
-RUN --mount=type=secret,id=python_libraries_token,required=true \
-    set -euo pipefail; \
-    export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 \
-        GIT_CONFIG_KEY_0=credential.https://github.com/Gill-Bates/python-libraries.git.helper \
-        GIT_CONFIG_VALUE_0='!f() { echo username=x-access-token; echo "password=$(cat /run/secrets/python_libraries_token)"; }; f' \
-        GIT_CONFIG_KEY_1=credential.useHttpPath GIT_CONFIG_VALUE_1=true; \
-    python -c 'import tomllib; print("\n".join(r for r in tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"] if r.lower().startswith("gillbates-")))' \
-        > /tmp/private-requirements.txt; \
-    expected="$(wc -l < /tmp/private-requirements.txt)"; \
-    (( expected > 0 )) || { echo "pyproject.toml lists no gillbates-* requirement" >&2; exit 1; }; \
-    tr '\n' '\0' < /tmp/private-requirements.txt \
-        | xargs -0 -n1 -P"$expected" pip wheel --no-cache-dir --no-deps --wheel-dir /wheels; \
-    built="$(find /wheels -name 'gillbates_*.whl' | wc -l)"; \
-    (( built == expected )) || { echo "built ${built} gillbates wheels, expected ${expected}" >&2; exit 1; }; \
-    python /opt/check_private_packages.py --require-stripped wheels /wheels; \
-    rm -f /tmp/private-requirements.txt
+# The tested gillbates-* wheels arrive as the named context `wheels` (ci.yml job `wheels`); this
+# empty stage is only the default, so the file parses without it.
+FROM scratch AS wheels
+
 FROM python:3.14-slim AS runtime
 
 # Always supplied via `docker buildx build --build-arg ...` (see the root setup.conf);
@@ -60,19 +37,19 @@ RUN apt-get update && apt-get upgrade -y \
     && groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --home-dir /app --shell /usr/sbin/nologin app
 
-# Only the stripped wheels from libs are installed (no git, compiler or token here); release.yml
-# expects them at /tmp/libs-wheels in direct_url.json. `--group` needs pip >= 25.1.
-# pip is removed at the end: its bundled SBOM makes Trivy report setuptools 70.3.0 (CVE-2025-47273).
+# Only this tool's wheels are installed, from /tmp/libs-wheels as check_private_packages.py expects;
+# `--group` needs pip >= 25.1. pip goes at the end: its SBOM makes Trivy report setuptools 70.3.0 (CVE-2025-47273).
 RUN --mount=type=bind,source=crowdsec-abuse-reporter/pyproject.toml,target=/tmp/pyproject.toml \
-    --mount=type=bind,from=libs,source=/wheels,target=/tmp/libs-wheels \
+    --mount=type=bind,source=.github/scripts/private_requirements.py,target=/tmp/private_requirements.py \
+    --mount=type=bind,from=wheels,target=/tmp/libs-wheels \
     set -eu; \
-    python -c 'import tomllib; print("\n".join(r for r in tomllib.load(open("/tmp/pyproject.toml", "rb"))["project"]["dependencies"] if not r.lower().startswith("gillbates-")))' \
-        > /tmp/requirements.txt; \
-    pip install --no-cache-dir --root-user-action=ignore -r /tmp/requirements.txt /tmp/libs-wheels/gillbates_*.whl --group /tmp/pyproject.toml:default; \
+    python /tmp/private_requirements.py wheels /tmp/libs-wheels /tmp/pyproject.toml > /tmp/private-wheels.txt; \
+    { python /tmp/private_requirements.py public /tmp/pyproject.toml; cat /tmp/private-wheels.txt; } > /tmp/requirements.txt; \
+    pip install --no-cache-dir --root-user-action=ignore -r /tmp/requirements.txt --group /tmp/pyproject.toml:default; \
     pip check; \
-    python -c 'import importlib, pathlib; [importlib.import_module(w.name.split("-")[0]) for w in pathlib.Path("/tmp/libs-wheels").glob("gillbates_*.whl")]'; \
+    python -c 'import importlib, pathlib; [importlib.import_module(pathlib.Path(w).name.split("-")[0]) for w in open("/tmp/private-wheels.txt").read().split()]'; \
     find /usr/local/lib -type d -name __pycache__ -path "*/gillbates_*" -prune -exec rm -rf {} +; \
-    rm -f /tmp/requirements.txt; \
+    rm -f /tmp/requirements.txt /tmp/private-wheels.txt; \
     python -m pip uninstall -y pip
 # Copy only the runtime files required by the application. Secrets and mutable
 # state stay outside the image in the mounted data volume.

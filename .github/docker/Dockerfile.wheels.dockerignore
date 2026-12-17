@@ -1,0 +1,6 @@
+# Allowlist for the repository-root context of Dockerfile.wheels: the tools' manifests and the two
+# helpers the build runs. Sources, settings and secrets never reach the build.
+*
+!*/pyproject.toml
+!.github/scripts/private_requirements.py
+!.github/scripts/check_private_packages.py

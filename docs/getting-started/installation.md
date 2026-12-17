@@ -3,35 +3,13 @@
 This page covers running the tools directly on a host. For the container path,
 see [Docker Deployment](docker.md).
 
-## Dependency manifests
+## Requirements
 
-There is no `requirements.txt` anywhere in this repository, and no root
-`pyproject.toml` either. **Every component owns its own manifest**, so each one
-can be deployed and upgraded without reference to the others. The tools are not
-installable packages; the manifest exists only to declare
-[PEP 735](https://peps.python.org/pep-0735/) dependency groups.
+- Python 3.14 and pip 25.1 or newer (`pip install --group` needs it)
+- `git`, a C compiler and read access to the private `Gill-Bates/python-libraries`
+  repository, because the shared `gillbates-*` packages are built from it on the host
 
-| Manifest | Group | Contents |
-|---|---|---|
-| `crowdsec-abuse-reporter/pyproject.toml` | `default` | `dnspython` (the HTTP stack `httpx2` comes with the `gillbates-*` packages) |
-| | `dev` | `pytest`, `ruff`, `jsonschema`, `httpx2` |
-| `crowdsec-metrics-exporter/pyproject.toml` | `default` | none (only the `gillbates-*` packages) |
-| | `dev` | `pytest`, `ruff`, `httpx2` |
-| `docs/pyproject.toml` | `default` | Zensical site builder |
-
-Each manifest also carries its own `[project].version` and its own
-`[tool.ruff]` section, which extends the shared root `ruff.toml` (deliberate `BLE001` ignore).
-
-!!! warning "pip 25.1 or newer is required"
-    `pip install --group` is what reads these groups. Older pip versions fail
-    with an unrecognised option.
-
-!!! warning "The shared packages are not in the groups"
-    The `gillbates-*` packages are listed in each manifest's `[project].dependencies`, which
-    `--group` does not read. A host install has to install that list as well; the commands below do
-    so. The packages live in a private git repository, so the host needs `git`, a C compiler for the
-    wheel build and read access (a git credential for `Gill-Bates/python-libraries`). The container
-    images need none of this on the host: they build the packages in the `libs` stage.
+The Docker images need none of this on the host.
 
 ## crowdsec-abuse-reporter
 
@@ -60,7 +38,7 @@ cp docker/settings.env.example settings.env
 python run.py
 ```
 
-`run.py` is a thin entry-point shim around `app.main`. On a direct host run the
+On a direct host run the
 database defaults to `data/abuse_alerts.db` inside the project directory.
 
 !!! danger "Keep the database when migrating"
@@ -134,4 +112,4 @@ the container health checks able to detect a broken run.
 
 - [Abuse Reporter Configuration](../abuse-reporter/configuration.md)
 - [Metrics Exporter Configuration](../metrics-exporter/configuration.md)
-- [Development Setup](../development/setup.md) — linting and tests
+- [Troubleshooting](../troubleshooting.md) — fixes by symptom

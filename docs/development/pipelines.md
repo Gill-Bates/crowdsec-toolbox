@@ -17,7 +17,7 @@ run for the same ref; the release gate on a tag ref is never cancelled.
 
 ## CI
 
-`discover` runs first; the other six jobs run in parallel after it. `release.yml` calls the same workflow as its gate.
+`discover` runs first; the other jobs run in parallel after it, except `check`, which also waits for `wheels`. `release.yml` calls the same workflow as its gate.
 
 ### `discover` — the tool list
 
@@ -32,9 +32,19 @@ the list is empty or when a tool lacks `docker/Dockerfile` or `docker/entrypoint
     `release.yml` (build matrix, version check, smoke-test imports, changelogs) and the
     root `setup.conf` still name the tools themselves.
 
+### `wheels` — the one build of the private packages
+Builds every `gillbates-*` requirement of all tools from the pinned tags of the private
+`python-libraries` repository, once per architecture (`amd64` on `ubuntu-latest`, `arm64` on
+`ubuntu-26.04-arm`, native runners). `.github/docker/Dockerfile.wheels` runs in `python:3.14-slim`,
+the base image of the runtime images, because a wheel built on a CI runner (Ubuntu libc, `linux_x86_64`)
+is not valid for the Debian image and arm64 needs its own. The token is the BuildKit secret
+`python_libraries_token` (from `RELEASE_TOKEN`). In the same step the build runs
+`check_private_packages.py --require-stripped wheels` and exports nothing else than the checked
+wheels. They are uploaded as the artifact `wheels-<arch>` (flat `gillbates_*.whl`, one day). Two tools
+that pin the same package to different tags fail the job.
 ### `check` — Ruff + pytest
 
-Two parallel legs. Both install the `default` and `dev` groups of every discovered tool (plus the `gillbates-*` packages of the tools' `[project].dependencies` from the private `python-libraries` repository, authenticated with `RELEASE_TOKEN`) so ruff
+Two parallel legs. Both install the `default` and `dev` groups of every discovered tool (plus the `gillbates-*` packages of the tools' `[project].dependencies`, installed from the artifact `wheels-amd64`) so ruff
 can resolve imports across the whole repository; one runs
 `ruff check --output-format=github` followed by `ruff format --check --diff`, the
 other runs each tool's full pytest suite from its own directory, one after another in a
@@ -206,7 +216,7 @@ tagged commit before the build; nothing is built or published unless it succeede
 | `meta` | first | Tag, version and `main` checks above |
 | `gate` | after `meta`, before the build | `ci.yml` on the tagged commit |
 | `registry-snapshot` | after `meta` | Records every digest the existing tags reach (`prune_replaced.py snapshot`); a failure only disables pruning |
-| `build` | after the snapshot and a successful gate; tool × architecture, 4 legs | Builds, smoke-tests, checks the private packages and scans one image, declares its fragment tag `<tool>-<version>-<arch>`, then pushes it and records the push digest |
+| `build` | after the snapshot and a successful gate; tool × architecture, 4 legs | Downloads `wheels-<arch>` of the gate, builds the image from them (named build context `wheels`), smoke-tests, checks the private packages and scans one image, declares its fragment tag `<tool>-<version>-<arch>`, then pushes it and records the push digest |
 | `create-manifest` | when `build` and `gate` succeeded | Checks both tools' indexes with an `imagetools` dry run, writes `<tool>-<version>` for both from the build digests, reads them back, then moves both `<tool>-latest` tags when the release is stable and newest |
 | `cleanup-arch-tags` | always | Deletes exactly the declared fragment tags; 404 is fine, any other answer fails the job and blocks the release |
 | `cleanup-dockerhub-tags` | when both `-latest` tags moved | Deletes older releases (see below) |
@@ -221,9 +231,18 @@ and executable. The Dockerfile runs `pip check` before it removes pip. A further
 `.github/scripts/check_private_packages.py` into the image and runs it in `tree`
 mode with `--require-stripped` over `site-packages`: every `gillbates-*` package
 must consist of compiled, stripped modules, the re-export `__init__.py` stubs,
-`py.typed` and its license files, and must come from the local wheel of the
-`libs` build stage. A package that ships sources fails the job before the Trivy
+`py.typed` and its license files, and must come from the local wheel in
+`/tmp/libs-wheels`. A package that ships sources fails the job before the Trivy
 scan and the push.
+
+!!! note "What is tested is what ships"
+    The `gillbates-*` wheels are built once per run: in the `wheels` job of the gate that
+    `release.yml` calls on the tagged commit. The `check` legs install the `amd64` set, and each
+    `build` leg downloads the `wheels-<arch>` artifact of the same run and passes it to the
+    image build as the named context `wheels`. No release step builds or fetches them again, so a
+    re-run of the workflow builds a new set, tests it and ships that one. The `check` legs run on the
+    runner OS while the image is Debian: the import check in the install step fails the leg when a
+    wheel cannot load there.
 
 !!! note "The image scan blocks the release"
     Each image is scanned with Trivy at `CRITICAL,HIGH` (fixed CVEs only) before
@@ -269,7 +288,7 @@ available to release jobs as repository or environment secrets.
 |---|---|
 | `DOCKERHUB_USERNAME` | Namespace and registry login |
 | `DOCKERHUB_TOKEN` | Docker Hub API tag listing, image pushes, and deletion of fragment tags, older release tags and replaced untagged objects; needs the Read, Write and Delete permissions |
-| `RELEASE_TOKEN` | Creating the GitHub Release, and read access to the private `Gill-Bates/python-libraries` repository for the `gillbates-*` installs in the `check` job and in the image builds |
+| `RELEASE_TOKEN` | Creating the GitHub Release, and read access to the private `Gill-Bates/python-libraries` repository for the `gillbates-*` wheel build in the `wheels` job |
 
 !!! note "Why `RELEASE_TOKEN` and not the default token"
     A release created with `GITHUB_TOKEN` does not emit a `release` event, so no
@@ -278,15 +297,16 @@ available to release jobs as repository or environment secrets.
 
 !!! note "`RELEASE_TOKEN` also reads `python-libraries`"
     Both tools depend on `gillbates-*` packages, git dependencies on the private
-    `Gill-Bates/python-libraries` repository. `ci.yml` (the `check` job, also when called
-    from `release.yml`, which passes the secret explicitly) and the release image builds
-    use `RELEASE_TOKEN` for it: in the CI step through the step environment and a git
-    credential helper, in `docker build` as the BuildKit secret `python_libraries_token`.
+    `Gill-Bates/python-libraries` repository. `ci.yml` (the `wheels` job, also when called
+    from `release.yml`, which passes the secret explicitly)
+    use `RELEASE_TOKEN` for it, only in the `wheels` job, as the BuildKit secret
+    `python_libraries_token` of `Dockerfile.wheels`. The test jobs and the image builds
+    download the wheels and need no token.
     A fine-grained PAT therefore needs `Contents: read` on `Gill-Bates/python-libraries` in
     addition to its release permissions (add that repository to its repository access); a
     classic PAT with `repo` scope already covers it. Pull requests from forks have no
     access to the secret, so the install step fails there with a "Missing RELEASE_TOKEN
-    secret" message. The `libs` stage of each Dockerfile fails when a pinned tag does not
+    secret" message. The `wheels` job fails when a pinned tag does not
     build to a compiled, stripped wheel, so every pinned tag must be a Cython release of
     `python-libraries`. Every tag pinned in a tool's `[project].dependencies` must therefore exist in `python-libraries`.
 

@@ -13,11 +13,11 @@ container talks to the CrowdSec Local API over the network and therefore needs
 ## Key Files
 | File | Description |
 |------|-------------|
-| `Dockerfile` | `libs` stage builds the `gillbates-*` wheels and checks them (compiled and stripped only), the runtime stage installs just those wheels; `python:3.14-slim`, GeoLite2 baseline from P3TERX's moving download paths, non-root user `app` (uid/gid 10001), `tini` as PID 1 (`ENTRYPOINT ["/usr/bin/tini", "--", "./entrypoint.sh"]`), env defaults, HEALTHCHECK |
+| `Dockerfile` | an empty `wheels` stage is the default of the named build context `wheels` (the tested `gillbates-*` wheels of `ci.yml`, or `./wheels` locally); the runtime stage installs only this tool's wheels from it; `python:3.14-slim`, GeoLite2 baseline from P3TERX's moving download paths, non-root user `app` (uid/gid 10001), `tini` as PID 1 (`ENTRYPOINT ["/usr/bin/tini", "--", "./entrypoint.sh"]`), env defaults, HEALTHCHECK |
 | `entrypoint.sh` | Root→`gosu` privilege drop, periodic run loop, background LAPI heartbeat and optional metrics loop treated as required children (death ends the container with exit 1), process-group signal forwarding |
 | `docker-compose.yml` | Hardened service definition on a plain bridge network; deliberately free of site-specific networks and addresses |
 | `settings.env.example` | Template for `./settings.env`; must list every supported variable |
-| `Dockerfile.dockerignore` | Allowlist for the repo-root build context under BuildKit — only `crowdsec-abuse-reporter/pyproject.toml`, `app/`, `run.py`, `docker/entrypoint.sh` and `.github/scripts/check_private_packages.py` (the `libs` stage's checker) get in; `**/tests/` and `**/AGENTS.md` are excluded explicitly as well. The manifest entry must name this tool's own `crowdsec-abuse-reporter/pyproject.toml`; a stale root-level `!pyproject.toml` keeps it out of the context and the pip layer fails with "not found". Legacy (non-BuildKit) builders ignore this file; the root `../../.dockerignore` denylist is the fallback for those |
+| `Dockerfile.dockerignore` | Allowlist for the repo-root build context under BuildKit — only `crowdsec-abuse-reporter/pyproject.toml`, `app/`, `run.py`, `docker/entrypoint.sh` and `.github/scripts/private_requirements.py` (selects this tool's wheels) get in; `**/tests/` and `**/AGENTS.md` are excluded explicitly as well. The manifest entry must name this tool's own `crowdsec-abuse-reporter/pyproject.toml`; a stale root-level `!pyproject.toml` keeps it out of the context and the pip layer fails with "not found". Legacy (non-BuildKit) builders ignore this file; the root `../../.dockerignore` denylist is the fallback for those |
 | `.gitignore` | Ignores the local `data/` bind-mount source (`data/*`, except a `.gitkeep`, which the repository does not track) |
 
 ## Subdirectories
@@ -124,10 +124,10 @@ Build and deploy commands live in the root `setup.conf` and are the source of tr
 cd <repo root>
 docker buildx build --platform linux/amd64 --pull -f crowdsec-abuse-reporter/docker/Dockerfile \
   --build-arg APP_VERSION=... --build-arg GIT_SHA=... --build-arg BUILD_DATE=... \
-  --secret id=python_libraries_token,env=PYTHON_LIBRARIES_TOKEN \
+  --build-context wheels=wheels \
   -t docker.cirrio.de/crowdsec-abuse-reporter:<version> -t docker.cirrio.de/crowdsec-abuse-reporter:latest --push .
 ```
-The root `setup.conf` reads `APP_VERSION` from this tool's own `pyproject.toml`, resolves
+Build the wheels first (the first block of the root `setup.conf`). The root `setup.conf` reads `APP_VERSION` from this tool's own `pyproject.toml`, resolves
 `GIT_SHA` from `HEAD`, and supplies both values to the image build.
 
 ### Common Patterns

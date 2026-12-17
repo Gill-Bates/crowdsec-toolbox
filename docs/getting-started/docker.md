@@ -22,9 +22,8 @@ docker pull giiibates/crowdsec-toolbox:metrics-exporter-latest
 ```
 
 There is no bare `latest` tag — with two tools in one repository it could only
-mean one of them. Docker Hub keeps only the newest release, so pin
-`<tool>-latest` or the current version tag. See
-[Build Pipelines](../development/pipelines.md#release).
+mean one of them. Docker Hub keeps only the newest release, so use
+`<tool>-latest` or the current version tag.
 
 The tracked Compose files pull the moving `latest` image tag rather than
 building locally. Scheduling lives in `settings.env`; Compose does not override
@@ -48,76 +47,12 @@ docker compose down && docker compose pull && docker compose up -d
 Read recent output with
 `docker compose logs --tail=100`; add `-f` to follow it. The stop grace periods
 allow an in-flight operation to finish before Docker sends SIGKILL. Each image
-defines the health check that matches its heartbeat files; Compose does not
-replace it with a generic command.
-
-## Building the images
-
-The build context is **the repository root**, because each Dockerfile copies the
-tool's `pyproject.toml` alongside its sources with repo-relative paths. Running
-`docker build .` from inside a `docker/` directory is intentionally unsupported.
-
-The manual build commands for both tools live in the root `setup.conf`:
-
-```bash
-PROJECT="crowdsec-abuse-reporter" && \
-cd /opt/crowdsec-toolbox && \
-VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("'"${PROJECT}"'/pyproject.toml", "rb"))["project"]["version"])')" && \
-GIT_SHA="$(git rev-parse --verify HEAD)" && \
-BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" && \
-docker buildx build \
-  --platform linux/amd64 \
-  --pull \
-  -f "${PROJECT}/docker/Dockerfile" \
-  --build-arg APP_VERSION="$VERSION" \
-  --build-arg GIT_SHA="$GIT_SHA" \
-  --build-arg BUILD_DATE="$BUILD_DATE" \
-  --secret id=python_libraries_token,env=PYTHON_LIBRARIES_TOKEN \
-  -t "docker.cirrio.de/${PROJECT}:latest" \
-  --push .
-```
-
-`PYTHON_LIBRARIES_TOKEN` is a GitHub token with read access to the private
-`Gill-Bates/python-libraries` repository (fine-grained PAT: `Contents: read`). It reaches the
-build only as a BuildKit secret mounted on the one `RUN` of the `libs` stage, which builds every
-`gillbates-*` package from `[project].dependencies` into a wheel and checks it with
-`.github/scripts/check_private_packages.py --require-stripped`: only compiled, stripped modules,
-re-export stubs and licenses are accepted, so a tag that ships plain sources fails the build.
-The runtime stage installs just those wheels; the token, `git` and the compiler never reach it,
-and the token never lands in an `ARG`, `ENV`, layer or the final image.
-
-Substitute `crowdsec-metrics-exporter` for `PROJECT` to build the other image;
-the command is otherwise identical.
-
-!!! note "The three build args have no defaults"
-    `APP_VERSION`, `GIT_SHA` and `BUILD_DATE` are declared without defaults on
-    purpose — the image is never built without them. They land in the startup
-    banner and in the image's OCI labels
-    (`org.opencontainers.image.version`, `.revision`, `.created`).
-
-`APP_VERSION` comes from `[project].version` in that tool's own `pyproject.toml`, which
-is the single source of truth for the version of both tools.
-
-### Build context filtering
-
-Each Dockerfile has a neighbouring `Dockerfile.dockerignore` that BuildKit picks
-up automatically. These are **allowlists**: everything is excluded except the
-tool's own manifest, its `app/`, its entry point, its entrypoint script and the
-`.github/scripts/check_private_packages.py` checker used by the `libs` stage.
-Secrets, databases, tests, the Grafana dashboards and the sibling tool never
-reach the build context.
-
-The repo-root `.dockerignore` is a denylist fallback for legacy non-BuildKit
-builders, which ignore the per-Dockerfile file. It exists as defence in depth so
-that even `DOCKER_BUILDKIT=0 docker build -f .../Dockerfile .` cannot ship
-`settings.env` or a `*.db` file to the daemon.
+brings its own health check; see [Health Checks](../reference/health.md).
 
 ## Scheduling
 
-Both entrypoints turn a one-shot script into a periodic job. The variables are
-read by `entrypoint.sh`, so they belong in `settings.env`, not in the application
-configuration. The templates list the supported scheduling variables and their
-deployment defaults.
+Both containers repeat the run on a schedule. Set these variables in
+`settings.env`; the templates list them with their defaults.
 
 | Variable | Default | Meaning |
 |---|---:|---|
@@ -149,9 +84,6 @@ interval plus the maximum jitter, because events could then fall between two run
 | `restart: always` | Restarts after any exit, including a dead helper loop (exit `1`); a container you stopped comes back when the Docker daemon restarts |
 | `stop_grace_period: 180s` | Gives an in-flight report time to finish after Docker sends SIGTERM |
 
-`tini` is PID 1 inside the image, so Compose sets no `init: true`. The entrypoint
-needs bash 5.1 or newer (`wait -n -p`), which the image provides.
-
 Use `docker compose run --rm -e RUN_ONCE=true crowdsec-abuse-reporter` for a
 manual one-shot run: `run` creates the container with restart policy `no`, whereas
 `RUN_ONCE=true` under `up` would be restarted after every exit `0`. Do not run a
@@ -159,21 +91,6 @@ one-shot while the service uses the same SQLite data.
 
 The exporter uses the same pattern: `restart: always`, `tini` as PID 1, and
 `docker compose run --rm -e RUN_ONCE=true crowdsec-metrics-exporter` for one export.
-
-## Privilege model
-
-The abuse reporter starts as root so the entrypoint can fix ownership of the paths
-Docker creates (a missing bind-mount source is created root-owned). It then
-`exec gosu app:app` and nothing past that line runs as root. The metrics exporter
-has no bind mount and runs as `10001:10001` from the start, without `gosu`. The
-application user of both is uid/gid `10001`.
-
-`/app` deliberately stays root-owned and read-only to the app user: an
-app-writable `entrypoint.sh` would let a compromised unprivileged process plant
-code that the next container start executes as root.
-
-See [Security Model](../reference/security.md) for the capability set and the
-rest of the hardening.
 
 ## Persistent data
 
@@ -184,13 +101,12 @@ rest of the hardening.
 
     | Path | Contents |
     |---|---|
-    | `data/abuse_alerts.db` | The at-most-once claim database |
+    | `data/abuse_alerts.db` | The record of reports already sent |
     | `data/heartbeat` | Refreshed only after an exit-0 main run |
     | `data/api_heartbeat` | Written by the background LAPI heartbeat loop |
 
-    The in-container path is fixed to `/data` by `entrypoint.sh` and is not
-    read from the environment. A deployment that needs the data elsewhere
-    bind-mounts a different host path onto `/data`.
+    The path inside the container is always `/data`. To keep the data elsewhere,
+    mount a different host path onto `/data`.
 
     !!! danger "Do not discard `data/`"
         `abuse_alerts.db` is the only record of what has already been reported.
@@ -237,5 +153,5 @@ For the reporting identity of the abuse reporter, see
 ## Next steps
 
 - [Health Checks](../reference/health.md) — what turns a container unhealthy
-- [Security Model](../reference/security.md) — capabilities and hardening
-- [Build Pipelines](../development/pipelines.md) — what CI verifies about these Dockerfiles
+- [Security](../reference/security.md) — hardening and secrets
+- [Troubleshooting](../troubleshooting.md) — fixes by symptom

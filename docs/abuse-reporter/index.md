@@ -11,16 +11,12 @@ reports.
 3. Resolves the responsible abuse contact through the Abusix DNS contact
    database.
 4. Emails an [X-ARF v4.2.0](https://www.x-arf.org/) report to that contact.
-5. Records the `(AlertId, IPAddress)` pair in SQLite so the same ban is reported
-   **at most once** per source IP.
+5. Remembers every handled ban, so the same ban is reported **at most once** per source IP.
 
 Alerts from a whitelisted ASN or network are never reported. Besides the manual
 `WHITELISTED_ASN` and `WHITELISTED_NETWORKS` lists, `AUTOWHITELIST` adds the ASN of the
 host's own public IP, so the host does not report itself; see
 [Never-report list](configuration.md#never-report-list).
-
-Because it talks to the LAPI directly, the container needs no access to
-`/var/run/docker.sock`.
 
 ## Report format
 
@@ -37,13 +33,6 @@ v4.2.0 schema requires; otherwise, and for scenarios without a connection
 mapping, the report is `reputation/threat_intelligence` with a `threat_type`.
 Scans and exploit attempts use `connection/vulnerability_scan`.
 
-## The idempotency key is a pair
-
-The key is `(AlertId, IPAddress)`, not `AlertId` alone: one CrowdSec alert can
-bundle bans for several IP addresses, and each of those is a separate report to a
-potentially different contact. A `Range` decision is never collapsed to its
-network address; see [Delivery Guarantees](delivery.md#the-key-is-a-pair).
-
 ## Run modes
 
 | Mode | Trigger | Behaviour |
@@ -57,10 +46,6 @@ and—when metrics are enabled—the separate metrics snapshot loop run alongsid
 each other. Their intervals come from `settings.env`; see
 [Container scheduling](configuration.md#container-scheduling).
 
-!!! note "Snapshot volume scales with ban duration"
-    Each metrics-only run writes one point per active decision, so the point
-    count grows with ban duration divided by the 60-second snapshot interval.
-
 ## Exit codes
 
 | Code | Meaning |
@@ -69,29 +54,21 @@ each other. Their intervals come from `settings.env`; see
 | `1` | Hard failure: configuration, GeoIP cold start, database init, LAPI fetch, a database error, metrics lost (outbox and backend both failed, or undelivered points dropped by the outbox bounds), a QuestDB server that is older than 10, a QuestDB dedup gate that cannot be verified (nothing written, outbox kept), a QuestDB TTL that cannot be applied, or outbox saturation |
 | `130` | Interrupted |
 
-The container entrypoint refreshes `/data/heartbeat` only on exit 0, which is
-what lets the health check distinguish a working run from a repeatedly failing
-one.
+The container health check reports `unhealthy` while runs keep failing; see [Health Checks](../reference/health.md).
 
-## What is stored where
+## What it keeps
 
-| Data | Location |
-|---|---|
-| Send claims and status per `(AlertId, IPAddress)` | SQLite, always |
-| Abuse-contact cache | SQLite, always |
-| Last run start/end, exit code, backend | SQLite `run_state` |
-| Report details (recipient, scenario, error) | SQLite when no metrics backend; otherwise the backend |
-| Metrics points not yet acknowledged | SQLite `metrics_outbox`, until the backend accepts them |
-| GeoLite2 databases | tmpfs, seeded from the image baseline |
-
-With a metrics backend enabled, SQLite holds **control data only** so no report
-data is stored twice. See [Metrics Backends](../reference/metrics-backends.md).
+The reporter stores its state in one SQLite file, `abuse_alerts.db`, in the data
+directory. It records which bans were already handled, so keep that file when you
+move the deployment; see [Delivery Guarantees](delivery.md). With a
+[metrics backend](../reference/metrics-backends.md) enabled, the report details
+(recipient, scenario, error) go to the backend instead of the file.
 
 ## Documentation
 
 - [Configuration](configuration.md) — every supported variable
-- [Delivery Guarantees](delivery.md) — the at-most-once claim protocol
-- [GeoIP Databases](geoip.md) — the baseline/tmpfs/update model
+- [Delivery Guarantees](delivery.md) — what happens when a send fails or is interrupted
+- [GeoIP Databases](geoip.md) — how the location data is kept current
 - [Metrics Backends](../reference/metrics-backends.md) — optional time-series output
 - [Grafana Dashboards](../reference/dashboards.md)
 

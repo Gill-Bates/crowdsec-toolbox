@@ -25,7 +25,7 @@ path, and shares no application code with its siblings. Each tool has its own
 | `crowdsec-abuse-reporter/` | CrowdSec LAPI bans → Abusix contact lookup → X-ARF abuse mail, at-most-once (see `crowdsec-abuse-reporter/AGENTS.md`) |
 | `crowdsec-metrics-exporter/` | CrowdSec decisions via the Local API → InfluxDB 2.x or QuestDB time series (see `crowdsec-metrics-exporter/AGENTS.md`) |
 | `docs/` | Central documentation site (Zensical) — see `docs/AGENTS.md` |
-| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `docs-build.yml`), `scripts/` (`check_private_packages.py` (allowlist and strip check for the `gillbates-*` packages, used by both Dockerfiles and `release.yml`), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
+| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`check_private_packages.py` (allowlist and strip check for the `gillbates-*` packages, run by `Dockerfile.wheels` and by `release.yml` on the finished image), `private_requirements.py` (splits a manifest into `gillbates-*` and other requirements and selects a tool's wheels; used by `ci.yml` and both tool Dockerfiles), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
 
 ## For AI Agents
 
@@ -53,16 +53,20 @@ path, and shares no application code with its siblings. Each tool has its own
 
   Each package is pinned by git tag in the tool's `[project].dependencies`. For local dev,
   install it editable from a checkout (`pip install -e /opt/python-libraries/packages/<name>`);
-  the image and CI install it from the pinned tag (git plus a token: `RELEASE_TOKEN` in CI,
-  the BuildKit secret `python_libraries_token` in `docker build`), so the tag must exist
-  before a build. The python-libraries CI creates `<name>-vX.Y.Z` once per new version.
-- Private packages ship compiled only: each Dockerfile has a `libs` stage that builds every
-  `gillbates-*` requirement of the tool's manifest into a wheel and runs
-  `.github/scripts/check_private_packages.py --require-stripped wheels /wheels`; the runtime
-  stage installs only those wheels from `/tmp/libs-wheels` (no git, compiler or token), and
-  `release.yml` re-checks the finished image with the `tree` mode. A pinned tag must therefore
-  be a Cython release of `python-libraries`; the checker is the one shared copy, allowlisted in
-  both `Dockerfile.dockerignore` files.
+  the wheels are built from the pinned tag once per pipeline run and architecture (git plus a
+  token: `RELEASE_TOKEN` in the `wheels` job, the BuildKit secret `python_libraries_token` in
+  `.github/docker/Dockerfile.wheels`), so the tag must exist before a run. The python-libraries CI
+  creates `<name>-vX.Y.Z` once per new version.
+- Private packages are built once and shipped as tested: `ci.yml` job `wheels` builds every
+  `gillbates-*` requirement of all tools into wheels per architecture (`Dockerfile.wheels`, native
+  runner, `python:3.14-slim`) and runs `check_private_packages.py --require-stripped wheels` there;
+  the artifact `wheels-<arch>` (flat `gillbates_*.whl`) is what the `check` job installs
+  (`pip install --find-links`, no git or token) and what `release.yml` passes to each image build as
+  the named context `wheels`. The Dockerfiles never build them: the runtime stage installs only its
+  tool's wheels from `/tmp/libs-wheels` (no git, compiler or token), and `release.yml` re-checks the
+  finished image with the `tree` mode. A pinned tag must therefore be a Cython release of
+  `python-libraries`, and two tools must pin a shared package to the same tag. Local builds produce
+  `./wheels` first (root `setup.conf`).
 - Each tool's runtime group is called `default`, its tooling group `dev`. Each
   manifest also carries that component's `[project].version`, its `[tool.pytest.ini_options]`
   and a `[tool.ruff]` that only sets `extend = "../ruff.toml"` plus tool-specific
