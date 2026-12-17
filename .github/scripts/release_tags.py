@@ -41,6 +41,7 @@ DOCKERHUB_LOGIN_URL = "https://hub.docker.com/v2/users/login/"
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 REQUEST_TIMEOUT_SECONDS = 15
 REQUEST_ATTEMPTS = 5
+DOCKER_ATTEMPTS = 3
 RETRY_DELAY_SECONDS = 2
 MAX_TAG_PAGES = 10_000
 PRUNE_POLL_ATTEMPTS = 12
@@ -205,21 +206,33 @@ def verify_manifest(expected: dict[str, str], actual: dict[str, str], reference:
         raise ReleaseTagsError(f"index {reference} does not match the build digests: {actual_text} != {expected_text}")
 
 
+def _stderr_tail(stderr: str) -> str:
+    """Last 300 characters of the docker error output on one line, so a failure names its cause."""
+    return " ".join(stderr.split())[-300:] or "no error output"
+
+
 def docker_command(arguments: list[str], *, input_text: str | None = None, timeout: int = 180) -> str:
-    try:
-        result = subprocess.run(
-            ["docker", *arguments],
-            input=input_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ReleaseTagsError(f"Docker command failed ({exc.__class__.__name__})") from exc
-    if result.returncode != 0:
-        raise ReleaseTagsError(f"Docker command failed with exit code {result.returncode}")
-    return result.stdout.strip()
+    # Every command used here is idempotent, so a registry hiccup is repeated instead of failing the release.
+    failure = ""
+    for attempt in range(DOCKER_ATTEMPTS):
+        try:
+            result = subprocess.run(
+                ["docker", *arguments],
+                input=input_text,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ReleaseTagsError(f"Docker command failed ({exc.__class__.__name__})") from exc
+        if result.returncode == 0:
+            return result.stdout.strip()
+        failure = f"exit code {result.returncode}: {_stderr_tail(result.stderr)}"
+        if attempt < DOCKER_ATTEMPTS - 1:
+            log("warning", f"Docker command failed with {failure}; retrying.")
+            time.sleep(RETRY_DELAY_SECONDS * (attempt + 1))
+    raise ReleaseTagsError(f"Docker command failed with {failure}")
 
 
 def inspect_manifest(reference: str) -> tuple[str, dict[str, str]]:

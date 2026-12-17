@@ -215,6 +215,46 @@ class PublishReleaseTest(unittest.TestCase):
         write_outputs.assert_called_once_with({"latest_published": "false"})
 
 
+class DockerCommandTest(unittest.TestCase):
+    @staticmethod
+    def completed(code: int, stdout: str = "", stderr: str = ""):
+        return release_tags.subprocess.CompletedProcess(["docker"], code, stdout, stderr)
+
+    def test_transient_failure_is_repeated_and_the_result_returned(self):
+        results = [self.completed(1, stderr="toomanyrequests"), self.completed(0, stdout=" ok \n")]
+        with (
+            patch.object(release_tags.subprocess, "run", side_effect=results) as run,
+            patch.object(release_tags.time, "sleep"),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(release_tags.docker_command(["buildx", "imagetools", "inspect", "x"]), "ok")
+        self.assertEqual(run.call_count, 2)
+
+    def test_persistent_failure_names_the_exit_code_and_the_error_tail(self):
+        noisy = "line one\n" + "x" * 400 + "\nunauthorized: authentication required\n"
+        with (
+            patch.object(release_tags.subprocess, "run", return_value=self.completed(1, stderr=noisy)) as run,
+            patch.object(release_tags.time, "sleep"),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(release_tags.ReleaseTagsError) as caught,
+        ):
+            release_tags.docker_command(["buildx", "imagetools", "create"])
+        message = str(caught.exception)
+        self.assertEqual(run.call_count, release_tags.DOCKER_ATTEMPTS)
+        self.assertIn("exit code 1", message)
+        self.assertTrue(message.endswith("unauthorized: authentication required"))
+        self.assertNotIn("line one", message)
+
+    def test_a_timeout_is_not_repeated(self):
+        timeout = release_tags.subprocess.TimeoutExpired(["docker"], 180)
+        with (
+            patch.object(release_tags.subprocess, "run", side_effect=timeout) as run,
+            self.assertRaises(release_tags.ReleaseTagsError),
+        ):
+            release_tags.docker_command(["buildx", "imagetools", "inspect", "x"])
+        self.assertEqual(run.call_count, 1)
+
+
 class FragmentCleanupTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory(prefix="release-fragments-test-")
