@@ -181,7 +181,7 @@ reviewable state of the repository.
 
 A tag can be pushed from any commit, so `meta`
 re-establishes what a tag alone cannot prove, and `gate` runs `ci.yml` on the
-tagged commit in parallel to the build; nothing is published unless both succeeded:
+tagged commit before the build; nothing is built or published unless it succeeded:
 
 - the run must come from a tag, not a branch — otherwise a manual run could
   republish a version from a different commit and move the `-latest` tags with it
@@ -204,14 +204,14 @@ tagged commit in parallel to the build; nothing is published unless both succeed
 | Job | Runs | Does |
 |---|---|---|
 | `meta` | first | Tag, version and `main` checks above |
-| `gate` | after `meta`, parallel to the build | `ci.yml` on the tagged commit |
+| `gate` | after `meta`, before the build | `ci.yml` on the tagged commit |
 | `registry-snapshot` | after `meta` | Records every digest the existing tags reach (`prune_replaced.py snapshot`); a failure only disables pruning |
-| `build` | after the snapshot; tool × architecture, 4 legs | Builds, smoke-tests, checks the private packages and scans one image, declares its fragment tag `<tool>-<version>-<arch>`, then pushes it and records the push digest |
+| `build` | after the snapshot and a successful gate; tool × architecture, 4 legs | Builds, smoke-tests, checks the private packages and scans one image, declares its fragment tag `<tool>-<version>-<arch>`, then pushes it and records the push digest |
 | `create-manifest` | when `build` and `gate` succeeded | Checks both tools' indexes with an `imagetools` dry run, writes `<tool>-<version>` for both from the build digests, reads them back, then moves both `<tool>-latest` tags when the release is stable and newest |
 | `cleanup-arch-tags` | always | Deletes exactly the declared fragment tags; 404 is fine, any other answer fails the job and blocks the release |
 | `cleanup-dockerhub-tags` | when both `-latest` tags moved | Deletes older releases (see below) |
 | `release` | when publication and fragment cleanup succeeded and the prune did not fail | Replaces the GitHub Release |
-| `prune-replaced` | last, also after a failed gate once the fragments are gone | Deletes the snapshot digests no tag reaches any more |
+| `prune-replaced` | last, after a published release | Deletes the snapshot digests no tag reaches any more |
 
 `build` runs on **native** runners rather than QEMU, because these images
 install apt packages and fetch two GeoLite2 databases, all of which emulate

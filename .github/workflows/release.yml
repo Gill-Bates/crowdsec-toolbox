@@ -25,8 +25,8 @@
 #
 # ci.yml gates main; this workflow gates tags, and a tag can be pushed from any
 # commit. The meta job therefore re-establishes what a tag alone cannot prove, and the
-# gate job runs ci.yml on the tagged commit in parallel to the build; nothing is
-# published unless both succeeded.
+# gate job runs ci.yml on the tagged commit before the build starts, so no image is
+# built or pushed unless lint, tests and manifest invariants passed.
 #
 
 name: Release
@@ -131,9 +131,9 @@ jobs:
             echo "build_date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           } >> "$GITHUB_OUTPUT"
 
-  # The same gate as a pull request, run on the tagged commit in parallel to the build:
-  # create-manifest needs it, so code that failed lint, tests or the manifest invariants
-  # never reaches a public tag.
+  # The same gate as a pull request, run on the tagged commit before the build: build
+  # needs it, so code that failed lint, tests or the manifest invariants is never built
+  # or pushed, not even as a fragment tag.
   gate:
     name: CI gate
     needs: meta
@@ -186,8 +186,9 @@ jobs:
 
   build:
     name: Build ${{ matrix.tool }} (${{ matrix.arch }})
-    needs: [meta, registry-snapshot]
-    # Starts after the snapshot, so prune-replaced knows what existed before this push.
+    needs: [meta, registry-snapshot, gate]
+    # Starts after the snapshot, so prune-replaced knows what existed before this push,
+    # and after the gate, so nothing is built or pushed before the checks passed.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     environment: release
@@ -636,16 +637,13 @@ jobs:
             });
 
   # Last job: deletes every snapshot digest that no tag reaches any more (the replaced
-  # version index and its children, a replaced `-latest`, deleted fragments). It also
-  # runs after a failed gate, because the build legs pushed fragments that are now gone.
+  # version index and its children, a replaced `-latest`, deleted fragments).
   prune-replaced:
     name: Prune replaced registry objects
     needs: [meta, gate, build, create-manifest, cleanup-arch-tags, cleanup-dockerhub-tags, release]
     if: >-
       !cancelled() &&
-      ((needs.create-manifest.result == 'success' && needs.release.result == 'success') ||
-       (needs.gate.result == 'failure' && needs.build.result == 'success' &&
-        needs.cleanup-arch-tags.result == 'success'))
+      needs.create-manifest.result == 'success' && needs.release.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
