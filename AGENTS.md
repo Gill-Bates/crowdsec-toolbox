@@ -51,12 +51,10 @@ path, and shares no application code with its siblings. Each tool has its own
   | `gillbates-geoip` | `packages/geoip/` | abuse reporter (`app/geoip.py` is a thin binding) |
   | `gillbates-public-ip` | `packages/public-ip/` | abuse reporter (`get_node_ip()` in `app/crowdsec.py`, `app/autowhitelist.py`) |
 
-  Each package is pinned by git tag in the tool's `[project].dependencies`. For local dev,
-  install it editable from a checkout (`pip install -e /opt/python-libraries/packages/<name>`);
-  the wheels are built from the pinned tag once per pipeline run and architecture (git plus a
-  token: `RELEASE_TOKEN` in the `wheels` job, the BuildKit secret `python_libraries_token` in
-  `.github/docker/Dockerfile.wheels`), so the tag must exist before a run. The python-libraries CI
-  creates `<name>-vX.Y.Z` once per new version.
+  The tool manifests declare the library release tags in `[project].dependencies`. For local
+  development, an editable install from `/opt/python-libraries/packages/<name>` is available.
+  The current CI builder reads the tag from the tool manifest and receives `RELEASE_TOKEN` as
+  the BuildKit secret `python_libraries_token`.
 - Private packages are built once and shipped as tested: `ci.yml` job `wheels` builds every
   `gillbates-*` requirement of all tools into wheels per architecture (`Dockerfile.wheels`, native
   runner, `python:3.14-slim`) and runs `check_private_packages.py --require-stripped wheels` there;
@@ -64,8 +62,8 @@ path, and shares no application code with its siblings. Each tool has its own
   (`pip install --find-links`, no git or token) and what `release.yml` passes to each image build as
   the named context `wheels`. The Dockerfiles never build them: the runtime stage installs only its
   tool's wheels from `/tmp/libs-wheels` (no git, compiler or token), and `release.yml` re-checks the
-  finished image with the `tree` mode. A pinned tag must therefore be a Cython release of
-  `python-libraries`, and two tools must pin a shared package to the same tag. Local builds produce
+  finished image with the `tree` mode. Use the same library release in both tools when they
+  share a package. Local builds produce
   `./wheels` first (root `setup.conf`).
 - Each tool's runtime group is called `default`, its tooling group `dev`. Each
   manifest also carries that component's `[project].version`, its `[tool.pytest.ini_options]`
@@ -124,3 +122,34 @@ Docker image as build args.
 
 <!-- MANUAL: Any manually added notes below this line are preserved on regeneration -->
 
+## Build and release artifacts
+
+Use the `ci-pipelines` release and Trivy gate rules for pipeline changes. Build each release
+image once per target platform. Smoke-test and scan that image in the local Docker store, verify
+its image ID before pushing, and build the multi-arch index from the platform digests returned by
+the pushes. Attach attestations to the published digest. Use the scanner supplied by a reviewed,
+SHA-pinned Trivy action, or a release CLI verified by checksum or signature. Retain the full
+vulnerability report before filtering the blocking verdict. A scheduled rescan, where configured,
+scans the published platform digests.
+
+Use the `python` compiled-distributions, `docker`, and `ci-pipelines` rules for `gillbates-*`.
+Build the stripped Cython wheels once per run, source revision, target platform and Python ABI.
+Use the locked source commit or an explicitly pinned commit for the build. Release tags name the
+versions. Before export, check the expected names and versions, the wheel content allowlist,
+and native ELF modules without `.symtab`, `.debug_*` or `.zdebug_*` sections. Use the producer
+repository's versioned wheel and installed-tree checker. Where a local copy is still needed,
+generate it from the shared source and check it for drift. Tests and the image build reuse the
+same artifact for their variant and verify the exact file set and SHA-256 hashes.
+Pass wheels as a named build context and scope Git credentials to the wheel builder as a BuildKit
+secret. Keep private implementation sources out of all shipped layers. Check the installed
+packages and native imports in the finished image on each shipped platform. Align the builder
+and runtime base by digest. Use the same locked public runtime dependencies and install them
+from hash-checked wheels in tests and the image.
+
+**Current implementation**
+
+`ci.yml` exports one `wheels-<arch>` set for both tools. Tests install `wheels-amd64`.
+`release.yml` selects each tool's wheels from its target artifact and records the platform digest
+from `docker push`. The build still uses the manifest tags and pip resolves public dependencies
+in CI and Docker. The wheel handoff still needs a file hash list, and Trivy uses a moving scanner
+version and filtered reports.
