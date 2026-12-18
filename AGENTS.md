@@ -25,7 +25,7 @@ path, and shares no application code with its siblings. Each tool has its own
 | `crowdsec-abuse-reporter/` | CrowdSec LAPI bans → Abusix contact lookup → X-ARF abuse mail, at-most-once (see `crowdsec-abuse-reporter/AGENTS.md`) |
 | `crowdsec-metrics-exporter/` | CrowdSec decisions via the Local API → InfluxDB 2.x or QuestDB time series (see `crowdsec-metrics-exporter/AGENTS.md`) |
 | `docs/` | Central documentation site (Zensical) — see `docs/AGENTS.md` |
-| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `security.yml` weekly rescan of the published images, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`private_wheels.py` (shared script, byte-for-byte copy: ties the wheels to the locks, `seal`, `verify`, `imports`) and `stage_wheels.py` (selects one tool's wheels from the verified artifact), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `tool_list.py` (the one list of tools and their smoke-test imports), `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
+| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `security.yml` manual rescan of the published images, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`private_wheels.py` (shared script, byte-for-byte copy: ties the wheels to the locks, `seal`, `verify`, `imports`) and `stage_wheels.py` (selects one tool's wheels from the verified artifact), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `tool_list.py` (the one list of tools and their smoke-test imports), `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
 
 ## For AI Agents
 
@@ -96,7 +96,7 @@ path, and shares no application code with its siblings. Each tool has its own
   more are pruned (`prune_replaced.py`), so `DOCKERHUB_TOKEN` needs Delete permission. The tool list comes from `tool_list.py`: a
   new `crowdsec-<name>` tool needs `docker/smoke-imports.txt` and `CHANGELOG.md` besides its Dockerfile. Each index
   digest is attested (`attest` job) before older tags are pruned and the release is created;
-  `security.yml` rescans the `-latest` images weekly.
+  `security.yml` rescans the `-latest` images on demand.
 
 ### Testing Requirements
 ```bash
@@ -137,8 +137,8 @@ image once per target platform. Smoke-test and scan that image in the local Dock
 its image ID before pushing, and build the multi-arch index from the platform digests returned by
 the pushes. Attach attestations to the published digest. Use the scanner supplied by a reviewed,
 SHA-pinned Trivy action, or a release CLI verified by checksum or signature. Retain the full
-vulnerability report before filtering the blocking verdict. A scheduled rescan, where configured,
-scans the published platform digests.
+vulnerability report before filtering the blocking verdict. There is no scheduled scan;
+a manual rescan scans the published platform digests.
 
 Use the `python` compiled-distributions, `docker`, and `ci-pipelines` rules for `gillbates-*`.
 Build the stripped Cython wheels once per run, source revision, target platform and Python ABI.
@@ -163,5 +163,4 @@ refuses a tag that no longer names the scanned ID and records the one digest `do
 the per-tool index is built from those digests, never from tags. Trivy is the default scanner of the
 SHA-pinned action (v0.70.0) or the CLI of `install_trivy.py` (concrete release, verified SHA-256), writes
 the complete report (`TRIVY_IGNOREFILE: /dev/null`, no severity or fix-state filter) and
-`trivy_report.py` derives the verdict. Provenance attestation, the weekly rescan of the published
-images and a single tool list for `release.yml` are not done yet.
+`trivy_report.py` derives the verdict.

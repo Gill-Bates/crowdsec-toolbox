@@ -4,7 +4,7 @@
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 #
 
-"""Open or update the one tracking issue of a failed scheduled workflow run.
+"""Open or update the one tracking issue of a failed workflow run.
 
 Runs inside GitHub Actions with GH_TOKEN set; the issue is found by its exact title.
 """
@@ -117,7 +117,7 @@ def mentions_run(repo: str, number: int, url: str) -> bool:
 def build_body(workflow: str, event: str, url: str) -> str:
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     return (
-        f"The scheduled workflow **{workflow}** failed ({event}, {stamp}).\n\n"
+        f"The workflow **{workflow}** failed ({event}, {stamp}).\n\n"
         f"Run: {url}\n\n"
         "The run summary lists the affected packages and the failed step. This issue "
         "stays open while the failure recurs; a later failed run adds a comment. "

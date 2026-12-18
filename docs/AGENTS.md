@@ -69,8 +69,7 @@ zensical serve --config-file zensical.toml                    # live preview
 ```
 CI also runs a lychee link check over the built site and a Trivy scan of the
 frozen docs environment; see `.github/workflows/docs-build.yml`. The site is
-deployed from `main` and rebuilt after a successful release; a failed weekly
-run opens a tracking issue.
+deployed from `main` and rebuilt after a successful release.
 
 ### Common Patterns
 - Task-oriented Markdown with fenced shell examples, Material admonitions

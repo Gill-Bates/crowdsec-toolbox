@@ -5,7 +5,7 @@ Three GitHub Actions workflows live in `.github/workflows/`.
 | Workflow | File | Trigger | Purpose |
 |---|---|---|---|
 | CI | `ci.yml` | push to any branch, PR to `main`, manual, called by `release.yml` | The gate: lint, tests, Dockerfiles, manifest invariants, workflow lint, source secret scan |
-| Deploy Documentation | `docs-build.yml` | docs changes, manual, weekly, after a successful release | Builds this site `--strict`, scans its dependencies, deploys to GitHub Pages |
+| Deploy Documentation | `docs-build.yml` | docs changes, manual, after a successful release | Builds this site `--strict`, scans its dependencies, deploys to GitHub Pages |
 | Release | `release.yml` | `v*` tag, manual | Runs the CI gate, builds both images multi-arch, publishes them to Docker Hub, creates the GitHub Release |
 
 Every job starts with `.github/scripts/ci_job_setup.py`, which prints the agent
@@ -110,11 +110,6 @@ and checks that `[project].version` is release-shaped
 | Pull request touching the same paths | Build and scan only, no deploy |
 | `workflow_dispatch` | Build, scan; deploy from `main`, or from another branch with the `deploy` input |
 | Successful `Release` run for a `v*` tag | Rebuild, scan, deploy, so the site follows what was published |
-| Weekly schedule (Mondays) | Re-scan the docs dependencies for new CVEs; a failed run opens or updates one tracking issue (`report-failure`) |
-
-!!! note "Why the weekly schedule"
-    A new CVE in the docs toolchain would otherwise only surface when something in
-    the repository happens to change.
 
 ### Jobs
 
@@ -253,7 +248,7 @@ scan and the push.
     the job when a report is unreadable or covers no OS and Python packages. The
     JSON report is uploaded as an artifact, also after a failed scan.
 
-### Attestation and the weekly rescan
+### Attestation and the manual rescan
 
 After `create-manifest`, job `attest` (matrix over the tools) logs in to Docker Hub and attests
 the index digest this run created with `actions/attest` (`push-to-registry`, no storage
@@ -262,7 +257,7 @@ and the GitHub Release wait for every attestation. The tag cleanup only deletes
 `<tool>-<version>[-<arch>]` tags and legacy candidates, and `prune_replaced.py` only digests
 that were reachable before the run, so the `sha256-<digest>` objects of the attestations stay.
 
-`security.yml` runs weekly and on demand. It resolves each tool's `<tool>-latest` to its
+`security.yml` runs on demand only. It resolves each tool's `<tool>-latest` to its
 index and platform digests (`release_tags.py resolve-published`), scans every platform by
 digest with the pinned trivy-action (`TRIVY_IGNOREFILE: /dev/null`), uploads the complete
 report and takes the verdict from `trivy_report.py`. A tool without a complete published
