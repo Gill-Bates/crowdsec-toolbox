@@ -25,7 +25,7 @@ path, and shares no application code with its siblings. Each tool has its own
 | `crowdsec-abuse-reporter/` | CrowdSec LAPI bans → Abusix contact lookup → X-ARF abuse mail, at-most-once (see `crowdsec-abuse-reporter/AGENTS.md`) |
 | `crowdsec-metrics-exporter/` | CrowdSec decisions via the Local API → InfluxDB 2.x or QuestDB time series (see `crowdsec-metrics-exporter/AGENTS.md`) |
 | `docs/` | Central documentation site (Zensical) — see `docs/AGENTS.md` |
-| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`private_wheels.py` (shared script, byte-for-byte copy: ties the wheels to the locks, `seal`, `verify`, `imports`) and `stage_wheels.py` (selects one tool's wheels from the verified artifact), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
+| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `security.yml` weekly rescan of the published images, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`private_wheels.py` (shared script, byte-for-byte copy: ties the wheels to the locks, `seal`, `verify`, `imports`) and `stage_wheels.py` (selects one tool's wheels from the verified artifact), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `tool_list.py` (the one list of tools and their smoke-test imports), `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
 
 ## For AI Agents
 
@@ -93,7 +93,10 @@ path, and shares no application code with its siblings. Each tool has its own
   deliberately no bare `latest`, since it could only mean one of the two tools.
   A rebuilt tag replaces its `<tool>-<version>` images and its GitHub Release; after a new
   stable release older version tags are deleted from Docker Hub, and objects no tag reaches any
-  more are pruned (`prune_replaced.py`), so `DOCKERHUB_TOKEN` needs Delete permission.
+  more are pruned (`prune_replaced.py`), so `DOCKERHUB_TOKEN` needs Delete permission. The tool list comes from `tool_list.py`: a
+  new `crowdsec-<name>` tool needs `docker/smoke-imports.txt` and `CHANGELOG.md` besides its Dockerfile. Each index
+  digest is attested (`attest` job) before older tags are pruned and the release is created;
+  `security.yml` rescans the `-latest` images weekly.
 
 ### Testing Requirements
 ```bash

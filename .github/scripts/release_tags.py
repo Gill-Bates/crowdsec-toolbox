@@ -646,7 +646,12 @@ def resolve_published(
             continue
         for platform, digest in sorted(entries.items()):
             rows.append(
-                {"tool": tool, "arch": platform.removeprefix("linux/").replace("/", "-"), "digest": digest, "index_digest": index_digest}
+                {
+                    "tool": tool,
+                    "arch": platform.removeprefix("linux/").replace("/", "-"),
+                    "digest": digest,
+                    "index_digest": index_digest,
+                }
             )
     return rows, problems
 
@@ -657,7 +662,9 @@ def run_resolve_published() -> int:
         log("error", problem)
     for row in rows:
         log("info", f"{row['tool']} {row['arch']}: {row['digest']} (index {row['index_digest']})")
-    write_outputs({"matrix": json.dumps({"include": rows}), "has_rows": str(bool(rows)).lower(), "problems": "; ".join(problems)})
+    write_outputs(
+        {"matrix": json.dumps({"include": rows}), "has_rows": str(bool(rows)).lower(), "problems": "; ".join(problems)}
+    )
     return 0
 
 

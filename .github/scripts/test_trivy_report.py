@@ -85,6 +85,13 @@ class FindingVerdictTest(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("exp:YYYY-MM-DD", output)
 
+    def test_report_of_another_artifact_is_a_scanner_failure(self):
+        report = {"ArtifactName": "registry.example/tool@sha256:aa"}
+        self.assertIn("sha256:aa", trivy_report.prove_ref(report, "registry.example/tool@sha256:aa"))
+        for wrong in (report, {}):
+            with self.assertRaises(trivy_report.ScanError):
+                trivy_report.prove_ref(wrong, "registry.example/tool@sha256:bb")
+
     def test_report_without_package_coverage_is_not_a_clean_scan(self):
         report = self.root / "empty.json"
         report.write_text(json.dumps({"SchemaVersion": 2, "Results": []}), encoding="utf-8")

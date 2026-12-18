@@ -21,16 +21,15 @@ run for the same ref; the release gate on a tag ref is never cancelled.
 
 ### `discover` — the tool list
 
-Finds the tools in the file system: every top-level directory with its own
-`pyproject.toml`, except `docs/` (the Zensical toolchain). The result is a JSON list
-(`["crowdsec-abuse-reporter", "crowdsec-metrics-exporter"]`) that the `manifest`,
-`container` and `check` jobs read, so a new tool joins the gate without a workflow
-edit. The detection does not depend on a pytest configuration. The job fails when
-the list is empty or when a tool lacks `docker/Dockerfile` or `docker/entrypoint.sh`.
-
-!!! note "Not derived from this list"
-    `release.yml` (build matrix, version check, smoke-test imports, changelogs) and the
-    root `setup.conf` still name the tools themselves.
+`.github/scripts/tool_list.py` is the one list of tools, used by `ci.yml` and `release.yml`
+(and by `release_tags.py` through its `TOOLS`). A tool is a top-level `crowdsec-<name>`
+directory with its own `pyproject.toml`, except `docs/` (the Zensical toolchain). Each tool
+must carry `docker/Dockerfile`, `docker/entrypoint.sh`, `docker/smoke-imports.txt` (the
+modules the release smoke test imports, comma-separated) and `CHANGELOG.md`; the job fails
+when the list is empty, a name breaks the pattern or a file is missing. A new tool then joins
+the gate, the build matrix, the release notes and the attestation without a workflow edit.
+The result is a JSON list (`["crowdsec-abuse-reporter", "crowdsec-metrics-exporter"]`) that
+the `manifest`, `container` and `check` jobs read.
 
 ### `wheels` — the one build of the private packages
 Builds every `gillbates-*` package of all tools from the commits that the tools' `uv.lock` files record
@@ -253,6 +252,21 @@ scan and the push.
     the scanned ID. `trivy_report.py` also fails
     the job when a report is unreadable or covers no OS and Python packages. The
     JSON report is uploaded as an artifact, also after a failed scan.
+
+### Attestation and the weekly rescan
+
+After `create-manifest`, job `attest` (matrix over the tools) logs in to Docker Hub and attests
+the index digest this run created with `actions/attest` (`push-to-registry`, no storage
+record); only that job has the `id-token` and `attestations` scopes. Pruning older release tags
+and the GitHub Release wait for every attestation. The tag cleanup only deletes
+`<tool>-<version>[-<arch>]` tags and legacy candidates, and `prune_replaced.py` only digests
+that were reachable before the run, so the `sha256-<digest>` objects of the attestations stay.
+
+`security.yml` runs weekly and on demand. It resolves each tool's `<tool>-latest` to its
+index and platform digests (`release_tags.py resolve-published`), scans every platform by
+digest with the pinned trivy-action (`TRIVY_IGNOREFILE: /dev/null`), uploads the complete
+report and takes the verdict from `trivy_report.py`. A tool without a complete published
+image fails the run; a failed run opens or updates one tracking issue.
 
 ### Existing images are replaced
 

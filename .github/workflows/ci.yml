@@ -61,21 +61,7 @@ jobs:
       # here instead of silently dropping out of the container matrix.
       - name: List tools
         id: list
-        run: |
-          set -euo pipefail
-          tools=()
-          while IFS= read -r dir; do
-            tools+=("${dir#./}")
-          done < <(find . -mindepth 2 -maxdepth 2 -name pyproject.toml -not -path './.*' -not -path './docs/*' -printf '%h\n' | sort)
-          [ "${#tools[@]}" -gt 0 ] || { echo "::error::no tool (top-level directory with a pyproject.toml) found"; exit 1; }
-          for tool in "${tools[@]}"; do
-            for required in docker/Dockerfile docker/entrypoint.sh; do
-              [ -f "${tool}/${required}" ] || { echo "::error::${tool}/${required} is missing"; exit 1; }
-            done
-          done
-          json="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${tools[@]}")"
-          echo "tools: ${json}"
-          echo "tools=${json}" >> "$GITHUB_OUTPUT"
+        run: python3 .github/scripts/tool_list.py --github-output list >/dev/null
 
   # Seconds-cheap checks that need no dependency install run beside the test job
   # and fail the run early; parallel on purpose, a PR gate has no irreversible step.
@@ -150,6 +136,7 @@ jobs:
           python3 .github/scripts/test_failure_issue.py
           python3 .github/scripts/test_shared_code.py
           python3 .github/scripts/test_prune_replaced.py
+          python3 .github/scripts/test_tool_list.py
           node --test .github/scripts/test_release_publish.cjs
 
   workflows:

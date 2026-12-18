@@ -129,6 +129,13 @@ def prove_targets(report: dict[str, Any], targets: list[str]) -> list[str]:
     return covered
 
 
+def prove_ref(report: dict[str, Any], ref: str) -> str:
+    """Return the evidence line for the scanned reference; another artifact's report proves nothing."""
+    if report.get("ArtifactName") != ref:
+        raise ScanError(f"report describes {report.get('ArtifactName')!r}, expected {ref!r}")
+    return f"artifact: {ref}"
+
+
 def check_scanner_log(path: Path, required: tuple[str, ...] = ()) -> None:
     """Fail on a scan on nothing or on embedded rules, or on a missing required line."""
     try:
@@ -288,7 +295,8 @@ def run_status(args: argparse.Namespace) -> int:
         raise ScanError("secret scan needs --log-file to prove the scanner ran")
     if args.log_file is not None:
         check_scanner_log(args.log_file, required)
-    covered = prove_coverage(report, args.expect_class, args.input)
+    covered = [prove_ref(report, args.expect_ref)] if args.expect_ref is not None else []
+    covered += prove_coverage(report, args.expect_class, args.input)
     for line in [*covered, *prove_targets(report, args.expect_target)]:
         log("info", f"Covered {line}")
     ignores = load_ignores(args.ignorefile) if args.ignorefile else frozenset()
@@ -322,6 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Result target that must list packages; repeat for several",
     )
+    status.add_argument("--expect-ref", help="Image reference as scanned, which the report must name (ArtifactName)")
     status.add_argument("--log-file", type=Path, help="Captured scanner log; required for class secret")
     status.add_argument("--input", type=Path, help="Scan input, required for 'secret'")
     status.add_argument(

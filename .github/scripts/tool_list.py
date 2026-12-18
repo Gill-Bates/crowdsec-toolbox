@@ -51,7 +51,9 @@ def discover(root: Path = ROOT) -> list[str]:
         if not directory.startswith(PREFIX) or NAME_RE.fullmatch(name) is None:
             problems.append(f"{directory}: a tool directory is named {PREFIX}<kebab-case-name>")
             continue
-        problems.extend(f"{directory}/{need} is missing" for need in REQUIRED_FILES if not (root / directory / need).is_file())
+        problems.extend(
+            f"{directory}/{need} is missing" for need in REQUIRED_FILES if not (root / directory / need).is_file()
+        )
     if problems:
         raise ToolListError("; ".join(problems))
     return found
