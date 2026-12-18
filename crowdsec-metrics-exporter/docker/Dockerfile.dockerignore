@@ -10,7 +10,8 @@
 # the pip layer with "not found".
 *
 !crowdsec-metrics-exporter/pyproject.toml
-!.github/scripts/private_requirements.py
+!crowdsec-metrics-exporter/uv.lock
+!.github/scripts/private_wheels.py
 !crowdsec-metrics-exporter/app/
 !crowdsec-metrics-exporter/main.py
 !crowdsec-metrics-exporter/docker/entrypoint.sh

@@ -186,7 +186,7 @@ wheels = [
 
 [[package]]
 name = "crowdsec-abuse-reporter"
-version = "1.1.0"
+version = "1.1.1"
 source = { virtual = "." }
 dependencies = [
     { name = "gillbates-crowdsec-lapi-client" },
@@ -214,8 +214,8 @@ dev = [
 requires-dist = [
     { name = "gillbates-crowdsec-lapi-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fcrowdsec-lapi-client&rev=gillbates-crowdsec-lapi-client-v0.2.0" },
     { name = "gillbates-geoip", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fgeoip&rev=gillbates-geoip-v0.15.1" },
-    { name = "gillbates-influxdb-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Finfluxdb-client&rev=gillbates-influxdb-client-v0.15.0" },
-    { name = "gillbates-logging", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Flogging&rev=gillbates-logging-v0.14.1" },
+    { name = "gillbates-influxdb-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Finfluxdb-client&rev=gillbates-influxdb-client-v0.15.1" },
+    { name = "gillbates-logging", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Flogging&rev=gillbates-logging-v0.14.2" },
     { name = "gillbates-public-ip", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fpublic-ip&rev=gillbates-public-ip-v0.13.1" },
     { name = "gillbates-questdb-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fquestdb-client&rev=gillbates-questdb-client-v0.17.1" },
     { name = "gillbates-shutdown-handler", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fshutdown-handler&rev=gillbates-shutdown-handler-v0.14.1" },
@@ -313,16 +313,16 @@ dependencies = [
 
 [[package]]
 name = "gillbates-influxdb-client"
-version = "0.15.0"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Finfluxdb-client&rev=gillbates-influxdb-client-v0.15.0#df9f320d740cedd04fd990006405e124379ae80b" }
+version = "0.15.1"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Finfluxdb-client&rev=gillbates-influxdb-client-v0.15.1#598d064f6decbe54ed4de9924411dc8ec63d2a81" }
 dependencies = [
     { name = "httpx2" },
 ]
 
 [[package]]
 name = "gillbates-logging"
-version = "0.14.1"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Flogging&rev=gillbates-logging-v0.14.1#b0fdcf23589208a41d4090e92ffc7cd143877963" }
+version = "0.14.2"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Flogging&rev=gillbates-logging-v0.14.2#598d064f6decbe54ed4de9924411dc8ec63d2a81" }
 
 [[package]]
 name = "gillbates-public-ip"

@@ -25,7 +25,7 @@ path, and shares no application code with its siblings. Each tool has its own
 | `crowdsec-abuse-reporter/` | CrowdSec LAPI bans → Abusix contact lookup → X-ARF abuse mail, at-most-once (see `crowdsec-abuse-reporter/AGENTS.md`) |
 | `crowdsec-metrics-exporter/` | CrowdSec decisions via the Local API → InfluxDB 2.x or QuestDB time series (see `crowdsec-metrics-exporter/AGENTS.md`) |
 | `docs/` | Central documentation site (Zensical) — see `docs/AGENTS.md` |
-| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`check_private_packages.py` (allowlist and strip check for the `gillbates-*` packages, run by `Dockerfile.wheels` and by `release.yml` on the finished image), `private_requirements.py` (splits a manifest into `gillbates-*` and other requirements and selects a tool's wheels; used by `ci.yml` and both tool Dockerfiles), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
+| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`private_wheels.py` (shared script, byte-for-byte copy: ties the wheels to the locks, `seal`, `verify`, `imports`) and `stage_wheels.py` (selects one tool's wheels from the verified artifact), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
 
 ## For AI Agents
 
@@ -55,14 +55,19 @@ path, and shares no application code with its siblings. Each tool has its own
   development, an editable install from `/opt/python-libraries/packages/<name>` is available.
   The current CI builder reads the tag from the tool manifest and receives `RELEASE_TOKEN` as
   the BuildKit secret `python_libraries_token`.
-- Private packages are built once and shipped as tested: `ci.yml` job `wheels` builds every
-  `gillbates-*` requirement of all tools into wheels per architecture (`Dockerfile.wheels`, native
-  runner, `python:3.14-slim`) and runs `check_private_packages.py --require-stripped wheels` there;
-  the artifact `wheels-<arch>` (flat `gillbates_*.whl`) is what the `check` job installs
-  (`pip install --find-links`, no git or token) and what `release.yml` passes to each image build as
-  the named context `wheels`. The Dockerfiles never build them: the runtime stage installs only its
-  tool's wheels from `/tmp/libs-wheels` (no git, compiler or token), and `release.yml` re-checks the
-  finished image with the `tree` mode. Use the same library release in both tools when they
+- Private packages are built once and shipped as tested: `ci.yml` job `wheels` builds the
+  `gillbates-*` packages of all tools from the commits in the tools' `uv.lock` files into one
+  artifact per architecture (`Dockerfile.wheels`, native runner, the digest-pinned `python:3.14-slim`
+  of the runtime images). The artifact holds `wheels/`, the shared checker at `SHARED_CHECKER_COMMIT`
+  in `checker/` and `SHA256SUMS`; `private_wheels.py` (a byte-for-byte copy of the shared script) seals
+  and verifies it with both locks, and locks that disagree on a package fail the build. Consumers
+  (`check` job, `release.yml`) run `verify` first, then `stage_wheels.py` copies one tool's own wheels
+  into a fresh directory: that is the named context `wheels` of its image build and what the tests
+  install. Public dependencies come from `uv export --frozen` (`--require-hashes --only-binary :all:`),
+  the wheels as files, then `pip check`; uv is pinned to 0.14.0 and is not in the images. The runtime
+  stage holds no uv, git, compiler or token and checks its wheels against its own lock; `release.yml`
+  records the image ID after the build and runs the smoke test and the `tree` and `imports` checks on
+  that ID. Use the same library release in both tools when they
   share a package. Local builds produce
   `./wheels` first (root `setup.conf`).
 - Each tool's runtime group is called `default`, its tooling group `dev`. Each
@@ -148,8 +153,12 @@ from hash-checked wheels in tests and the image.
 
 **Current implementation**
 
-`ci.yml` exports one `wheels-<arch>` set for both tools. Tests install `wheels-amd64`.
-`release.yml` selects each tool's wheels from its target artifact and records the platform digest
-from `docker push`. The build still uses the manifest tags and pip resolves public dependencies
-in CI and Docker. The wheel handoff still needs a file hash list, and Trivy uses a moving scanner
-version and filtered reports.
+`ci.yml` exports one `wheels-<arch>` artifact for both tools. Tests install `wheels-amd64`.
+`release.yml` verifies the artifact, stages each tool's wheels, records the image ID after the
+build and runs the smoke test, `tree`, `imports` and Trivy on that ID. `release_tags.py push-image`
+refuses a tag that no longer names the scanned ID and records the one digest `docker push` reports;
+the per-tool index is built from those digests, never from tags. Trivy is the default scanner of the
+SHA-pinned action (v0.70.0) or the CLI of `install_trivy.py` (concrete release, verified SHA-256), writes
+the complete report (`TRIVY_IGNOREFILE: /dev/null`, no severity or fix-state filter) and
+`trivy_report.py` derives the verdict. Provenance attestation, the weekly rescan of the published
+images and a single tool list for `release.yml` are not done yet.

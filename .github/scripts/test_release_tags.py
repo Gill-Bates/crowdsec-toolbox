@@ -302,6 +302,10 @@ class FragmentCleanupTest(unittest.TestCase):
 
 OLD = "sha256:" + "1" * 64
 NEW = "sha256:" + "2" * 64
+CLEAN_VERDICT = (
+    "✅ No HIGH/CRITICAL findings with a fix available (unfixed, not blocking: 0 CRITICAL, 0 HIGH; ignored: 0)"
+)
+CRITICAL_VERDICT = "⚠️ 1 CRITICAL, 0 HIGH with a fix available (unfixed, not blocking: 0 CRITICAL, 0 HIGH; ignored: 0)"
 OTHER = "sha256:" + "3" * 64
 
 
@@ -412,22 +416,47 @@ class PushedDigestParsingTest(unittest.TestCase):
         with self.assertRaisesRegex(release_tags.ReleaseTagsError, "one image digest"):
             release_tags.parse_push_digest("The push refers to repository [example/image]\n")
 
-    def test_push_command_writes_digest_file(self):
-        with tempfile.TemporaryDirectory(prefix="release-push-digest-test-") as directory:
-            root = Path(directory)
-            digest_file = root / "digests" / "abuse-reporter-amd64"
-            push_output_file = root / "docker-push.log"
-            push_output_file.write_text(f"tag: digest: {AMD64} size: 1", encoding="utf-8")
-            with patch.dict(
-                "os.environ",
-                {
-                    "PUSH_OUTPUT_FILE": str(push_output_file),
-                    "DIGEST_FILE": str(digest_file),
-                },
-            ):
-                release_tags.run_record_pushed_digest()
+    def push_environment(self, root: Path) -> dict[str, str]:
+        return {
+            "IMAGE_NAME": "example/image",
+            "IMAGE_TAG": "abuse-reporter-1.0.0-amd64",
+            "EXPECTED_IMAGE_ID": AMD64,
+            "DIGEST_FILE": str(root / "digests" / "abuse-reporter-amd64"),
+        }
 
-            self.assertEqual(digest_file.read_text(encoding="utf-8"), AMD64)
+    def test_push_command_records_the_digest_of_the_push_for_the_scanned_image(self):
+        with tempfile.TemporaryDirectory(prefix="release-push-digest-test-") as directory:
+            environment = self.push_environment(Path(directory))
+            calls: list[list[str]] = []
+
+            def fake_docker(arguments, **_):
+                calls.append(arguments)
+                return AMD64 if arguments[0] == "image" else f"tag: digest: {OTHER} size: 1"
+
+            with patch.dict("os.environ", environment), patch.object(release_tags, "docker_command", fake_docker):
+                release_tags.run_push_image()
+
+            self.assertEqual(Path(environment["DIGEST_FILE"]).read_text(encoding="utf-8"), OTHER)
+            self.assertEqual([call[0] for call in calls], ["image", "push"])
+
+    def test_push_command_refuses_a_tag_that_no_longer_names_the_scanned_image(self):
+        with tempfile.TemporaryDirectory(prefix="release-push-digest-test-") as directory:
+            environment = self.push_environment(Path(directory))
+            calls: list[list[str]] = []
+
+            def fake_docker(arguments, **_):
+                calls.append(arguments)
+                return OTHER
+
+            with (
+                patch.dict("os.environ", environment),
+                patch.object(release_tags, "docker_command", fake_docker),
+                self.assertRaisesRegex(release_tags.ReleaseTagsError, "expected the scanned image"),
+            ):
+                release_tags.run_push_image()
+
+            self.assertEqual([call[0] for call in calls], ["image"])
+            self.assertFalse(Path(environment["DIGEST_FILE"]).exists())
 
 
 class ReleaseNotesCompositionTest(unittest.TestCase):
@@ -474,7 +503,7 @@ class ReleaseNotesCompositionTest(unittest.TestCase):
         self.assertLess(notes.index("### Abuse Reporter"), notes.index("### Metrics Exporter"))
         self.assertLess(notes.index("### Metrics Exporter"), notes.index("### Security Scan (Trivy)"))
         self.assertLess(notes.index("### Security Scan (Trivy)"), notes.index("### Code Statistics (cloc)"))
-        self.assertIn("| `abuse-reporter/amd64` | ✅ No HIGH/CRITICAL findings | 3 |", notes)
+        self.assertIn(f"| `abuse-reporter/amd64` | {CLEAN_VERDICT} | 3 |", notes)
         self.assertIn("`Security` Abuse Reporter security entry.", notes)
         self.assertIn("`Fix` Metrics Exporter fix.", notes)
         self.assertIn("1 file, 2 lines", notes)
@@ -511,11 +540,16 @@ class ReleaseNotesCompositionTest(unittest.TestCase):
             release_notes.compose_release_notes("1.0.2", changelog, changelog, "  \n", self.trivy)
 
     def test_reports_findings_per_image(self):
-        finding = {"Severity": "CRITICAL", "VulnerabilityID": "CVE-2026-0001", "PkgName": "libc6"}
+        finding = {
+            "Severity": "CRITICAL",
+            "VulnerabilityID": "CVE-2026-0001",
+            "PkgName": "libc6",
+            "FixedVersion": "2.42",
+        }
         trivy = [*self.trivy, ("metrics-exporter/arm64", self.write_report("metrics.json", [finding]))]
         changelog = "## [1.0.2] - 2026-11-19\n\n- `New` Release entry."
         notes = release_notes.compose_release_notes("1.0.2", changelog, changelog, "cloc", trivy)
-        self.assertIn("| `metrics-exporter/arm64` | ⚠️ 1 CRITICAL, 0 HIGH findings | 3 |", notes)
+        self.assertIn(f"| `metrics-exporter/arm64` | {CRITICAL_VERDICT} | 3 |", notes)
 
     def test_rejects_missing_or_empty_trivy_evidence(self):
         changelog = "## [1.0.2] - 2026-11-19\n\n- `New` Release entry."

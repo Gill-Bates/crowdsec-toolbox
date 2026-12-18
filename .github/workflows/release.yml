@@ -248,7 +248,19 @@ jobs:
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: wheels-${{ matrix.arch }}
-          path: ${{ runner.temp }}/wheels
+          path: ${{ runner.temp }}/wheel-artifact
+
+      # Hash list and locked set are verified on the runner; only this tool's own wheels, staged
+      # into a fresh directory, become the build context (the image build holds no token).
+      - name: Verify the wheel artifact and stage the tool's wheels
+        env:
+          PROJECT: ${{ steps.project.outputs.name }}
+        run: |
+          set -euo pipefail
+          locks=()
+          for lock in crowdsec-*/uv.lock; do locks+=(--lock "$lock"); done
+          python3 .github/scripts/private_wheels.py "${locks[@]}" verify "$RUNNER_TEMP/wheel-artifact" > /dev/null
+          python3 .github/scripts/stage_wheels.py "$RUNNER_TEMP/wheel-artifact" "$RUNNER_TEMP/wheels" --lock "${PROJECT}/uv.lock" > /dev/null
 
       # Build context is the repository root: each Dockerfile bind-mounts its own
       # tool's pyproject.toml and COPYs repo-relative paths, and the neighbouring
@@ -274,6 +286,15 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.tool }}-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.tool }}-${{ matrix.arch }}
 
+      # Every later check refers to this ID, not to the mutable tag.
+      - name: Record image ID
+        id: image
+        run: |
+          set -euo pipefail
+          image_id="$(docker image inspect --format '{{.Id}}' "${IMAGE_NAME}:${IMAGE_TAG}")"
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected image ID: $image_id" >&2; exit 1; }
+          echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
+
       # Cheap but real: proves the `default` dependency group actually resolved
       # inside the image (pip is removed there; the Dockerfile ran `pip check` before)
       # and that the entrypoint is present and executable. A
@@ -283,7 +304,7 @@ jobs:
       # settings.
       - name: Smoke-test the image
         env:
-          IMAGE: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          IMAGE: ${{ steps.image.outputs.image_id }}
           TOOL: ${{ matrix.tool }}
         run: |
           set -euo pipefail
@@ -297,46 +318,49 @@ jobs:
           echo "Reported version:"
           docker run --rm --entrypoint printenv "$IMAGE" APP_VERSION GIT_SHA
 
-      # The checker is piped in, so the image needs no copy of it. A package that is not
-      # compiled and stripped fails here before the Trivy scan and the push.
+      # The verified checker of the artifact checks the recorded image ID with the tool's own expected set:
+      # read-only mounts, no network. Run before anything imports the packages (imports write __pycache__).
       - name: Verify private packages ship compiled code only
         env:
-          IMAGE: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          IMAGE_ID: ${{ steps.image.outputs.image_id }}
+          PROJECT: ${{ steps.project.outputs.name }}
         run: |
           set -euo pipefail
-          docker run --rm -i --entrypoint python "$IMAGE" \
-            - --require-stripped tree /usr/local/lib/python3.14/site-packages \
-            < .github/scripts/check_private_packages.py
+          python3 .github/scripts/private_wheels.py --lock "${PROJECT}/uv.lock" expected > "$RUNNER_TEMP/expected-private.txt"
+          site=/usr/local/lib/python3.14/site-packages
+          docker run --rm --network none --entrypoint python \
+            -v "$RUNNER_TEMP/wheel-artifact/checker:/check:ro" -v "$RUNNER_TEMP/expected-private.txt:/expected.txt:ro" \
+            "$IMAGE_ID" /check/check_private_packages.py tree "$site" \
+            --expected /expected.txt --local-wheel-prefix file:///tmp/libs-wheels/
+          # Every compiled module, submodules included, must load on this platform; none found fails.
+          docker run --rm --network none --entrypoint python \
+            -v "$PWD/.github/scripts/private_wheels.py:/check/private_wheels.py:ro" \
+            "$IMAGE_ID" /check/private_wheels.py imports "$site" > /dev/null
 
-      # Blocking, like the docs scan: a vulnerable image must not reach Docker Hub.
-      # Only findings with an available fix count (ignore-unfixed), so a rebuild on
-      # a fresh base image clears them. Accepted exceptions belong in .trivyignore,
-      # each with a reason. The scan runs before the push step on purpose.
+      # Complete report first: no severity, fix-state or ignore filter. The scanner is the default of the
+      # SHA-pinned action revision (v0.70.0); the verdict is derived from the report in the next step.
       - name: Trivy scan
         id: trivy
         # Pinned to an immutable commit SHA, see GHSA-69fq-xp46-6x23.
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          # Trivy loads ./.trivyignore by default; the report must stay complete.
+          TRIVY_IGNOREFILE: /dev/null
         with:
-          version: 'latest'
           cache: 'true'
           scan-type: 'image'
-          image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          image-ref: ${{ steps.image.outputs.image_id }}
           format: 'json'
           output: 'trivy-${{ matrix.tool }}-${{ matrix.arch }}.json'
-          exit-code: '1'
-          ignore-unfixed: true
           # Lists every package, so a clean scan still proves which targets it covered.
           list-all-pkgs: true
           scanners: 'vuln'
-          # See .trivyignore for findings accepted on purpose; each needs a reason.
-          trivyignores: '.trivyignore'
-          severity: 'CRITICAL,HIGH'
           timeout: '10m'
 
-      # Proves the report is valid and covers OS and Python packages: an unreadable
-      # report or a scan of nothing must not read as "0 findings". The scan step
-      # above is what fails on findings; this one still lists them in the summary.
-      - name: Summarize Trivy report
+      # Proves the report is valid and covers OS and Python packages, then applies the verdict: fixable
+      # CRITICAL/HIGH block, unfixed ones are counted, unexpired .trivyignore entries apply and are counted.
+      # The push step only runs when this one passes.
+      - name: Evaluate Trivy report
         if: ${{ !cancelled() && steps.trivy.conclusion != 'skipped' }}
         env:
           TOOL: ${{ matrix.tool }}
@@ -345,6 +369,7 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/trivy_report.py status "trivy-${TOOL}-${ARCH}.json" \
             --expect-class os-pkgs --expect-class lang-pkgs \
+            --ignorefile .trivyignore --fail-on-findings \
             --summary-title "Trivy (${TOOL}, ${ARCH})" --list 20 >> "$GITHUB_STEP_SUMMARY"
 
       # Also on a failed scan, so the findings behind a red run stay inspectable.
@@ -376,23 +401,23 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+      # Refuses a tag that no longer names the scanned image ID, then records the one digest the push reports.
       - name: Push tested image and record registry digest
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           IMAGE_NAME: ${{ env.IMAGE_NAME }}
           IMAGE_TAG: ${{ env.IMAGE_TAG }}
-          PUSH_OUTPUT_FILE: ${{ runner.temp }}/docker-push-${{ matrix.tool }}-${{ matrix.arch }}.log
+          EXPECTED_IMAGE_ID: ${{ steps.image.outputs.image_id }}
           DIGEST_FILE: digests/${{ matrix.tool }}-${{ matrix.arch }}
         run: |
           set -euo pipefail
           docker logout docker.io >/dev/null 2>&1 || true
           trap 'docker logout docker.io >/dev/null 2>&1 || true' EXIT
           printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
-          docker push "$IMAGE_NAME:$IMAGE_TAG" | tee "$PUSH_OUTPUT_FILE"
+          python3 .github/scripts/release_tags.py push-image
           docker logout docker.io
           trap - EXIT
-          python3 .github/scripts/release_tags.py record-pushed-digest
 
       - name: Upload digest
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

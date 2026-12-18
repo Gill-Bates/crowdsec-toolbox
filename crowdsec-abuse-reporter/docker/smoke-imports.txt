@@ -1,0 +1,1 @@
+httpx2, dns.resolver, geoip2.database, gillbates_crowdsec_lapi_client, gillbates_geoip, gillbates_public_ip

@@ -2,9 +2,10 @@
 #
 # CVEs accepted for the published crowdsec-toolbox images, consumed by the
 # Trivy scans in .github/workflows/release.yml, ci.yml and docs-build.yml.
-# The image and docs scans already pass ignore-unfixed, so every entry here is
-# a finding that HAS a fix available and is accepted anyway. Each entry needs a
-# reason and an `exp:` date, after which Trivy reports it again and forces a
+# The scans write the complete report with TRIVY_IGNOREFILE=/dev/null and trivy_report.py
+# applies this file to the verdict only; unfixed findings are only counted, so every
+# entry here is a finding that HAS a fix available and is accepted anyway. Each entry needs a
+# reason and an `exp:` date, after which the verdict blocks on it again and forces a
 # re-check.
 #
 # Format: `<id> exp:YYYY-MM-DD`, with the reason in a comment above it.
