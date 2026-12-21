@@ -38,14 +38,12 @@ class BannerTest(unittest.TestCase):
         title_line = next(line for line in lines if "crowdsec-abuse-reporter" in line)
         version_line = next(line for line in lines if "| by Gill-Bates" in line)
         banner_lines = lines[: lines.index(title_line)]
-        disclaimer_line = next(line for line in lines if "not affiliated with CrowdSec" in line)
-        canvas_width = max(map(len, [*banner_lines, title_line, version_line, disclaimer_line]))
+        canvas_width = max(map(len, [*banner_lines, title_line, version_line]))
 
         self.assertEqual(len(title_line), canvas_width)
         self.assertTrue(all(len(line) == canvas_width for line in banner_lines))
         self.assertEqual(title_line, ">>> crowdsec-abuse-reporter | Automated Abuse Reporting <<<".center(canvas_width))
         self.assertEqual(version_line, "v1.2.3 (abcdef1) | by Gill-Bates".center(canvas_width))
-        self.assertEqual(disclaimer_line, "Independent project; not affiliated with CrowdSec".center(canvas_width))
 
     def test_release_notice_of_this_repository_follows_the_banner(self):
         buffer = io.StringIO()
@@ -53,7 +51,7 @@ class BannerTest(unittest.TestCase):
         with patch.object(release_checker, "release_status", return_value=newer) as lookup, redirect_stdout(buffer):
             print_banner("1.9.0", "abcdef1234567890")
         head, _, tail = buffer.getvalue().partition("\n\nA new version is available: v2.0.0")
-        self.assertTrue(head.rstrip().endswith("not affiliated with CrowdSec"))
+        self.assertTrue(head.rstrip().endswith("| by Gill-Bates"))
         self.assertTrue(tail.endswith("\n\n"))
         lookup.assert_called_once_with("1.9.0", "Gill-Bates/crowdsec-toolbox")
 

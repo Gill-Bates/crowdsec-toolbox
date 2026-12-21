@@ -141,7 +141,7 @@ def test_main_banner_centers_metadata_and_separates_logs(main_env, capsys):
 
     lines = capsys.readouterr().out.splitlines()
     title_index = next(i for i, line in enumerate(lines) if "crowdsec-metrics-exporter" in line)
-    banner_block = lines[: title_index + 3]
+    banner_block = lines[: title_index + 2]
     canvas_width = max(map(len, banner_block))
     assert len(lines[title_index]) == canvas_width
     assert all(len(line) == canvas_width for line in lines[:title_index])
@@ -149,9 +149,8 @@ def test_main_banner_centers_metadata_and_separates_logs(main_env, capsys):
         canvas_width
     )
     assert lines[title_index + 1] == f"v{VERSION} ({GIT_SHA[:7]}) | by Gill-Bates".center(canvas_width)
-    assert lines[title_index + 2] == "Independent project; not affiliated with CrowdSec".center(canvas_width)
-    assert lines[title_index + 3] == ""
-    assert " | INFO     | crowdsec_metrics | Starting CrowdSec" in lines[title_index + 4]
+    assert lines[title_index + 2] == ""
+    assert " | INFO     | crowdsec_metrics | Starting CrowdSec" in lines[title_index + 3]
 
 
 def test_banner_uses_colors_only_for_tty_and_prints_build_metadata(monkeypatch):
@@ -195,7 +194,7 @@ def test_banner_prints_the_release_notice_of_this_repository_after_the_banner(mo
     banner.print_banner("1.9.0", "abcdef012345")
     out = capsys.readouterr().out
     head, _, tail = out.partition("\n\nA new version is available: v2.0.0")
-    assert head.rstrip().endswith("not affiliated with CrowdSec")
+    assert head.rstrip().endswith("| by Gill-Bates")
     assert tail.endswith("\n\n")
     assert calls == [("1.9.0", "Gill-Bates/crowdsec-toolbox")]
 
