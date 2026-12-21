@@ -60,6 +60,11 @@ def _now_us() -> int:
     return time.time_ns() // 1000
 
 
+def _store_clock_us() -> int:
+    # Looks _now_us up per call, so a patched clock also reaches an already open store.
+    return _now_us()
+
+
 def _get_store() -> TsdbStore:
     """Return the open store, reopening it when the database path changed."""
     global _store, _store_path
@@ -69,7 +74,7 @@ def _get_store() -> TsdbStore:
             _close_locked()
         if _store is None:
             # The store lives for the whole process; sync FULL keeps spooled points crash-safe.
-            _store = open_store(path, options=StoreOptions(clock_us=_now_us))
+            _store = open_store(path, options=StoreOptions(clock_us=_store_clock_us))
             _store_path = path
         return _store
 

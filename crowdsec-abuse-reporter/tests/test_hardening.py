@@ -591,6 +591,7 @@ class DatabaseHardeningTest(unittest.TestCase):
                 sidecar = path.with_name(outbox.OUTBOX_FILENAME + suffix)
                 if sidecar.exists():
                     self.assertEqual(sidecar.stat().st_mode & 0o077, 0, sidecar.name)
+
     def test_get_cached_abuse_contact_distinguishes_negative_cache(self):
         class FakeCursor:
             def __init__(self, row):
@@ -1825,6 +1826,7 @@ class ReportBodyHardeningTest(unittest.TestCase):
             self.assertEqual(reportbody._redact_context_value(key, "x"), "[REDACTED]", key)
         for key in ("session_ids", "jwt_issuer", "session_count"):
             self.assertFalse(reportbody._is_sensitive_key(key), key)
+
     def test_extract_context_details_aligns_longer_labels(self):
         # source_ip and SourceRange are suppressed (redundant with INCIDENT/NETWORK).
         # Only non-suppressed keys must align at the same column.
@@ -1973,6 +1975,7 @@ class EntrypointHardeningTest(_EntrypointSandbox, unittest.TestCase):
         documented = re.search(r"min\(interval / 10, (\d+)\)", docs)
         self.assertTrue(arithmetic and logged and documented)
         self.assertEqual({arithmetic[1], logged[1], documented[1]}, {arithmetic[1]})
+
     def test_entrypoint_rejects_oversized_numbers_and_accepts_the_maximum(self):
         # An oversized value would overflow bash arithmetic; the bound is checked as a string.
         seconds = 31536000
