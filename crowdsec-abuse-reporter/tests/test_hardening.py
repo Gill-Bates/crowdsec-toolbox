@@ -44,11 +44,11 @@ from app import (
     config,
     crowdsec,
     database,
-    outbox,
     dns_utils,
     geoip,
     heartbeat,
     logger,
+    outbox,
     reportbody,
 )
 from app import main as crowdsec_main

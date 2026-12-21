@@ -19,11 +19,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.banner import print_banner
 
 
+def _status(state):
+    return release_checker.ReleaseStatus(state, "Gill-Bates/crowdsec-toolbox", "1.9.0", "2.0.0")
+
+
 class BannerTest(unittest.TestCase):
     def test_print_banner_centers_logo_and_metadata_on_one_canvas(self):
         buffer = io.StringIO()
 
-        with patch.object(release_checker, "version_notice", return_value=None), redirect_stdout(buffer):
+        with (
+            patch.object(release_checker, "release_status", return_value=_status(release_checker.ReleaseState.CURRENT)),
+            redirect_stdout(buffer),
+        ):
             print_banner("1.2.3", "abcdef1234567890")
 
         self.assertTrue(buffer.getvalue().endswith("\n\n"))
@@ -42,12 +49,13 @@ class BannerTest(unittest.TestCase):
 
     def test_release_notice_of_this_repository_follows_the_banner(self):
         buffer = io.StringIO()
-        with patch.object(release_checker, "version_notice", return_value="NOTICE") as notice, redirect_stdout(buffer):
+        newer = _status(release_checker.ReleaseState.NEWER)
+        with patch.object(release_checker, "release_status", return_value=newer) as lookup, redirect_stdout(buffer):
             print_banner("1.9.0", "abcdef1234567890")
-        head, _, tail = buffer.getvalue().partition("\n\nNOTICE")
+        head, _, tail = buffer.getvalue().partition("\n\nA new version is available: v2.0.0")
         self.assertTrue(head.rstrip().endswith("not affiliated with CrowdSec"))
-        self.assertEqual(tail, "\n\n")
-        notice.assert_called_once_with("1.9.0", "Gill-Bates/crowdsec-toolbox", use_color=False)
+        self.assertTrue(tail.endswith("\n\n"))
+        lookup.assert_called_once_with("1.9.0", "Gill-Bates/crowdsec-toolbox")
 
 
 if __name__ == "__main__":

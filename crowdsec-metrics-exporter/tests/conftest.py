@@ -56,4 +56,10 @@ def no_release_lookup(monkeypatch):
     """Keep the startup banner offline; tests of the lookup itself patch it again."""
     import gillbates_github_release_checker
 
-    monkeypatch.setattr(gillbates_github_release_checker, "version_notice", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        gillbates_github_release_checker,
+        "release_status",
+        lambda running, repo: gillbates_github_release_checker.ReleaseStatus(
+            gillbates_github_release_checker.ReleaseState.FAILED, repo, running
+        ),
+    )

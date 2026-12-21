@@ -185,17 +185,19 @@ def test_banner_uses_colors_only_for_tty_and_prints_build_metadata(monkeypatch):
 def test_banner_prints_the_release_notice_of_this_repository_after_the_banner(monkeypatch, capsys):
     calls = []
 
-    def notice(running, repo, *, use_color):
-        calls.append((running, repo, use_color))
-        return "NOTICE"
+    def status(running, repo):
+        calls.append((running, repo))
+        return gillbates_github_release_checker.ReleaseStatus(
+            gillbates_github_release_checker.ReleaseState.NEWER, repo, running, "2.0.0"
+        )
 
-    monkeypatch.setattr(gillbates_github_release_checker, "version_notice", notice)
+    monkeypatch.setattr(gillbates_github_release_checker, "release_status", status)
     banner.print_banner("1.9.0", "abcdef012345")
     out = capsys.readouterr().out
-    head, _, tail = out.partition("\n\nNOTICE")
+    head, _, tail = out.partition("\n\nA new version is available: v2.0.0")
     assert head.rstrip().endswith("not affiliated with CrowdSec")
-    assert tail == "\n\n"
-    assert calls == [("1.9.0", "Gill-Bates/crowdsec-toolbox", False)]
+    assert tail.endswith("\n\n")
+    assert calls == [("1.9.0", "Gill-Bates/crowdsec-toolbox")]
 
 
 def test_event_ceiling_exports_partial_events_and_main_exits_1(monkeypatch, main_env):
