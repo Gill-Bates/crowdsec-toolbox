@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/tests/test_main.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 import ipaddress
@@ -84,6 +85,28 @@ class MainHelpersTest(unittest.TestCase):
                 claim.assert_not_called()
                 send.assert_not_called()
 
+    def test_only_an_uncertain_send_is_finalized_as_unknown_outcome(self):
+        alert = {"id": 9, "source": {"ip": "203.0.113.5"}, "scenario": "s"}
+        cases = (
+            (abuse.UncertainSendError("connection dropped during transfer"), True),
+            ("SMTP error: 554 rejected", False),
+        )
+        for error, expected_unknown in cases:
+            with self.subTest(error=type(error).__name__):
+                with (
+                    patch.object(crowdsec_main, "WHITELISTED_ASN", frozenset()),
+                    patch.object(crowdsec_main, "extract_abuse_contact", return_value="abuse@example.com"),
+                    patch.object(crowdsec_main, "print_processing"),
+                    patch.object(crowdsec_main, "print_mail_error"),
+                    patch.object(crowdsec_main, "claim_alert_for_send", return_value=True),
+                    patch.object(crowdsec_main, "send_abuse_report", return_value=(False, error)),
+                    patch.object(crowdsec_main, "finalize_alert") as finalize,
+                ):
+                    result = crowdsec_main.process_single_alert(alert, 1, 1, "host")
+
+                self.assertEqual(result.error_type, "send_error")
+                self.assertIs(finalize.call_args.kwargs["outcome_unknown"], expected_unknown)
+
     def test_geoip_asn_whitelist_blocks_send_when_crowdsec_supplies_no_asn(self):
         alert = {"id": 9, "source": {"ip": "203.0.113.5"}, "scenario": "s"}
         with (
@@ -120,6 +143,31 @@ class MainHelpersTest(unittest.TestCase):
             alerts, _, _, whitelisted = crowdsec_main.deduplicate_and_filter_alerts(decisions, set())
         self.assertEqual([alert["id"] for alert in alerts], [2])
         self.assertEqual(whitelisted, 1)
+
+    def test_handled_subnet_covers_every_address_of_it_and_nothing_else(self):
+        keys = [
+            (1, "203.0.113.5"),
+            (2, "203.0.113.250"),
+            (3, "203.0.114.5"),
+            (4, "2001:db8:1:2::1"),
+            (5, "2001:db8:1:ffff::9"),
+        ]
+        handled = {"203.0.113.77", "2001:db8:1:5::3"}
+        result = crowdsec_main.add_handled_subnets(keys, {(3, "203.0.114.5")}, handled)
+        self.assertEqual(
+            result,
+            {
+                (1, "203.0.113.5"),
+                (2, "203.0.113.250"),
+                (3, "203.0.114.5"),
+                (4, "2001:db8:1:2::1"),
+                (5, "2001:db8:1:ffff::9"),
+            },
+        )
+        self.assertEqual(crowdsec_main.add_handled_subnets(keys, set(), {"203.0.113.77"}), {keys[0], keys[1]})
+        with patch.object(crowdsec_main, "IPV4_PREFIX_LENGTH", 0):
+            self.assertEqual(crowdsec_main.add_handled_subnets(keys, set(), {"203.0.113.77"}), set())
+        self.assertEqual(crowdsec_main.add_handled_subnets(keys, {keys[2]}, set()), {keys[2]})
 
     def test_get_alert_id_rejects_missing_invalid_and_non_positive_values(self):
         self.assertIsNone(crowdsec_main.get_alert_id({}))
@@ -404,6 +452,25 @@ class MainHelpersTest(unittest.TestCase):
         self.assertEqual(subject.splitlines(), [subject])
         self.assertTrue(subject.startswith("XARF Abuse Report - "))
 
+    def test_error_escaping_the_send_is_an_unknown_outcome_but_a_build_error_stays_retryable(self):
+        alert = {"id": 9, "source": {"ip": "203.0.113.5"}, "scenario": "s"}
+        with (
+            patch.object(crowdsec_main, "build_mail_body", return_value="body"),
+            patch.object(crowdsec_main, "build_xarf_report", return_value='{"type": "t"}'),
+            patch.object(crowdsec_main, "send_abuse_mail", side_effect=OSError("close failed")),
+        ):
+            ok, error = crowdsec_main.send_abuse_report(alert, "abuse@example.com", "host")
+        self.assertFalse(ok)
+        self.assertIsInstance(error, abuse.UncertainSendError)
+        with (
+            patch.object(crowdsec_main, "build_mail_body", side_effect=KeyError("source")),
+            patch.object(crowdsec_main, "send_abuse_mail") as send,
+        ):
+            ok, error = crowdsec_main.send_abuse_report(alert, "abuse@example.com", "host")
+        self.assertFalse(ok)
+        self.assertNotIsInstance(error, abuse.UncertainSendError)
+        send.assert_not_called()
+
     def _pace(self, pacer, result, handler=None, remaining=5):
         handler = handler or DummyInterruptHandler()
         with patch.object(crowdsec_main, "interruptible_sleep") as mock_sleep:
@@ -541,6 +608,7 @@ class MainHelpersTest(unittest.TestCase):
             patch.object(crowdsec_main, "get_node_ip", return_value="127.0.0.1"),
             patch.object(crowdsec_main, "get_crowdsec_decisions", return_value=alerts),
             patch.object(crowdsec_main, "batch_check_processed_alerts", return_value=set()),
+            patch.object(crowdsec_main, "handled_ips", return_value=set()),
             patch.object(
                 crowdsec_main,
                 "deduplicate_and_filter_alerts",
@@ -627,6 +695,7 @@ class MainHelpersTest(unittest.TestCase):
                 side_effect=crowdsec_main.CrowdSecFetchError("boom"),
             ),
             patch.object(crowdsec_main, "batch_check_processed_alerts", return_value=set()),
+            patch.object(crowdsec_main, "handled_ips", return_value=set()),
             patch.object(crowdsec_main, "WHITELISTED_ASN", frozenset({"8881", "51167"})),
             patch.object(
                 crowdsec_main,

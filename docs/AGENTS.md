@@ -53,10 +53,8 @@ written to `site/` there.
   `app/config.py` files are authoritative for configuration variables — the
   `settings.env.example` templates have known drift (see
   `../crowdsec-abuse-reporter/docker/AGENTS.md`).
-- Keep the precedence difference between the two tools intact wherever settings
-  loading is described: the abuse reporter loads `settings.env` with
-  `override=False` (environment wins), the exporter with `override=True` (file
-  wins).
+- Both tools read their settings from the process environment. Docker Compose
+  supplies them through `env_file: ./settings.env`.
 - Invariants that must not be softened into "best practice" advice: the
   at-most-once claim protocol, the never-retry rule for `unknown_send_state`,
   the no-Docker-socket rule, and that a QuestDB upsert key must be a tag column.
@@ -69,8 +67,7 @@ zensical serve --config-file zensical.toml                    # live preview
 ```
 CI also runs a lychee link check over the built site and a Trivy scan of the
 frozen docs environment; see `.github/workflows/docs-build.yml`. The site is
-deployed from `main` and rebuilt after a successful release; a failed weekly
-run opens a tracking issue.
+deployed from `main` and rebuilt after a successful release.
 
 ### Common Patterns
 - Task-oriented Markdown with fenced shell examples, Material admonitions

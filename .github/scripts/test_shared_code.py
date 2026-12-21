@@ -6,9 +6,8 @@
 
 """Fail when the deliberately duplicated code of the two tools drifts apart.
 
-These blocks are deliberate copies (banner, version, the `settings.env` parser and the
-downsampling constants), not code from a shared package. Comparing the AST
-ignores comments, formatting and docstrings, not behavior.
+Compare the banner and downsampling definitions by AST to catch behavior drift
+independently of comments, formatting and docstrings.
 """
 
 import ast
@@ -22,18 +21,10 @@ METRICS = ROOT / "crowdsec-metrics-exporter" / "app"
 # (abuse-reporter file, exporter file, names that must be identical)
 SHARED = (
     ("banner.py", "banner.py", ("print_banner",)),
-    ("version.py", "version.py", ("_version_from_pyproject", "VERSION", "GIT_SHA")),
     (
         "config.py",
         "config.py",
-        (
-            "_parse_env_line",
-            "load_settings_env",
-            "QUESTDB_DOWNSAMPLING_PROFILES",
-            "QUESTDB_DOWNSAMPLING_SCHEMA_VERSION",
-            "QUESTDB_DOWNSAMPLING_STATE_TABLE",
-            "QUESTDB_DOWNSAMPLING_DISABLED_PROFILE",
-        ),
+        ("QUESTDB_DOWNSAMPLING_PROFILES",),
     ),
 )
 

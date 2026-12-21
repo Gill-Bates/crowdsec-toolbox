@@ -1,3 +1,16 @@
+## [1.2.0] - 2026-12-21
+
+- `Changed` **Breaking:** Export the settings as environment variables before starting the tool directly. Docker Compose still loads `settings.env`.
+- `Changed` QuestDB downsampling creates new rollup views from the available raw data. Existing views remain available under their old names.
+- `Changed` A CrowdSec LAPI that rejects the token with 401 or 403 while alert details are fetched now stops the fetch with the authentication hint instead of silently continuing with the summary alert.
+- `Fix` A `QUESTDB_TTL` shorter than one day, such as `12h`, stops startup with an error. It used to switch the QuestDB retention off without a message.
+- `Fix` A port of `0` in `INFLUXDB_URL` or `QUESTDB_URL` is rejected instead of silently becoming port 80 or 443.
+- `Fix` A line break or NUL character in `INFLUXDB_TOKEN`, `QUESTDB_TOKEN`, `QUESTDB_USERNAME` or `QUESTDB_PASSWORD` stops startup with an error that names the setting.
+- `Fix` `RUN_ONCE` counts only when it is exactly `true`, as in the container entrypoint and health check.
+
+<details markdown="1">
+<summary>Previous versions...</summary>
+
 ## [1.1.0] - 2026-12-17
 
 - `New` After the start banner, a release check shows whether a newer crowdsec-toolbox release exists. It stays silent when offline and never delays or fails the start.

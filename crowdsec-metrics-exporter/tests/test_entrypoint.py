@@ -2,6 +2,7 @@
 #
 # crowdsec-metrics-exporter/tests/test_entrypoint.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 # docker/entrypoint.sh scheduling variables and run_once exit handling, run through bash with a stub python.
@@ -16,6 +17,8 @@ import time
 from pathlib import Path
 
 import pytest
+
+from app import derived
 
 _ENTRYPOINT = Path(__file__).resolve().parents[1] / "docker" / "entrypoint.sh"
 _DOCKERFILE = _ENTRYPOINT.parent / "Dockerfile"
@@ -151,7 +154,7 @@ def test_jitter_is_derived_from_the_interval(sandbox, interval, max_jitter):
     assert stderr == ""
     match = re.fullmatch(_SCHEDULING, lines[-1])
     assert match
-    assert int(match.group(1)) == max_jitter
+    assert int(match.group(1)) == max_jitter == derived.max_jitter_seconds(int(interval, 10))
     assert 0 <= int(match.group(2)) <= max_jitter
 
 

@@ -2,6 +2,7 @@
 #
 # crowdsec-metrics-exporter/app/influxdb.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
@@ -83,9 +84,10 @@ def _coordinate(value: object, limit: float) -> float | None:
 def format_influxdb_line_protocol(alert: dict, hostname: str, *, host: str | None = None) -> str | None:
     """Convert a CrowdSec alert into one InfluxDB line protocol line.
 
-    Returns None (after a warning) when `start_at` is missing or unparsable:
-    the current time would defeat deduplication, so the caller skips the alert
-    and rates the run as failed. Missing or invalid coordinates are left out of
+    Returns None (after a warning) when `start_at` is missing or unparsable, the
+    alert id is unusable, or a value cannot be escaped (a backslash before a
+    separator): the current time would defeat deduplication, so the caller skips
+    the alert and rates the run as failed. Missing or invalid coordinates are left out of
     the point; the other fields are still written.
 
     Args:
@@ -119,8 +121,8 @@ def format_influxdb_line_protocol(alert: dict, hostname: str, *, host: str | Non
             "alert_id": int(alert.get("alert_id", 0)),
         }
 
-    except ValueError as e:
-        # A backslash before a separator cannot be stored; sending it would invalidate the batch.
+    except (ValueError, TypeError) as e:
+        # A backslash before a separator or a non-numeric alert_id cannot be stored; sending it would break the batch.
         print_warning(f"Skipping alert {alert.get('alert_id')!r}: {e}")
         return None
     timestamp = parse_timestamp_ns(alert.get("start_at"))

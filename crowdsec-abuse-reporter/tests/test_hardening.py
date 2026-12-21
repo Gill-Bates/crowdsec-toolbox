@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/tests/test_hardening.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 import base64
@@ -43,6 +44,7 @@ from app import (
     config,
     crowdsec,
     database,
+    outbox,
     dns_utils,
     geoip,
     heartbeat,
@@ -113,6 +115,12 @@ class AbuseHardeningTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertNotIsInstance(err, abuse.UncertainSendError)
 
+    def test_a_failing_refusal_log_does_not_turn_an_accepted_mail_into_a_failure(self):
+        with patch.object(abuse, "_log_refusals", side_effect=RuntimeError("log broke")):
+            (ok, err), _server = self._send_with_sendmail(return_value={})
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+
     def test_partially_refused_primary_recipients_count_as_delivered(self):
         (ok, err), _server = self._send_with_sendmail(return_value={"b@example.com": (550, b"no")})
         self.assertTrue(ok)
@@ -179,6 +187,21 @@ class AbuseHardeningTest(unittest.TestCase):
 
 
 class AbusixHardeningTest(unittest.TestCase):
+    def test_undecodable_txt_record_does_not_hide_a_later_valid_contact(self):
+        class Rdata:
+            def __init__(self, strings):
+                self.strings = strings
+
+        answers = [Rdata([b"\xff"]), Rdata([b"abuse@example.com"])]
+        with patch.object(abusix._resolver, "resolve", return_value=answers):
+            self.assertEqual(abusix.query_abuse_contact_dns("203.0.113.4"), "abuse@example.com")
+
+    def test_ipv4_mapped_address_uses_ipv4_prefix_and_query(self):
+        self.assertEqual(abusix.get_ip_prefix("::ffff:8.8.8.8"), abusix.get_ip_prefix("8.8.8.8"))
+        with patch.object(abusix._resolver, "resolve", side_effect=dns.resolver.NXDOMAIN) as resolve:
+            abusix.query_abuse_contact_dns("::ffff:8.8.8.8")
+        self.assertEqual(resolve.call_args.args[0], "8.8.8.8.abuse-contacts.abusix.org")
+
     def test_build_resolver_uses_container_system_dns(self):
         fake_resolver = dns.resolver.Resolver(configure=False)
         fake_resolver.nameservers = ["10.30.0.2"]
@@ -240,6 +263,15 @@ class DatabaseHardeningTest(unittest.TestCase):
                 )
 
             self.assertEqual(database.get_alert_stats(), {"total": 4, "successful": 1, "failed": 1})
+
+    def test_schema_accepts_every_handled_status_and_tombstones_are_handled(self):
+        self.assertLessEqual(set(database.TOMBSTONE_STATUSES), set(database.HANDLED_STATUSES))
+        with self._fresh_db(), database.db_transaction() as conn:
+            conn.executemany(
+                "INSERT INTO abuse_alerts (AlertId, Recipient, IPAddress, Scenario, Sent, Status) "
+                "VALUES (?, 'a@example.com', ?, 'test', 0, ?)",
+                [(i, f"203.0.113.{i}", status) for i, status in enumerate(database.HANDLED_STATUSES, 1)],
+            )
 
     def test_database_connection_uses_five_second_busy_timeout(self):
         with self._fresh_db():
@@ -370,13 +402,17 @@ class DatabaseHardeningTest(unittest.TestCase):
                         old_schema_rows,
                     )
                     raw.commit()
+                # An old install's file is chmod 0600 by the entrypoint before the start.
+                path.chmod(0o600)
             database.close_connection()
+            outbox.close_outbox()
             with patch.object(database, "DB_PATH", path), patch.object(database, "_db_initialized", False):
                 database.init_db()
                 try:
                     yield path
                 finally:
                     database.close_connection()
+                    outbox.close_outbox()
 
     @staticmethod
     def _age_all(days):
@@ -421,6 +457,26 @@ class DatabaseHardeningTest(unittest.TestCase):
             # failed: deleted, not protected; a fresh claim equals the retry.
             self.assertEqual(database.batch_check_processed_alerts([(2, "203.0.113.1")]), set())
             self.assertTrue(database.claim_alert_for_send(2, "203.0.113.1", "s"))
+
+    def test_a_subnet_is_reported_once_across_runs_and_after_compaction(self):
+        sibling_a, sibling_b, other = "203.0.113.7", "203.0.113.200", "198.51.100.9"
+        with self._fresh_db():
+            self.assertTrue(database.claim_alert_for_send(1, sibling_a, "s"))
+            database.finalize_alert(1, "a@example.com", sibling_a, "s", True)
+            self.assertTrue(database.claim_alert_for_send(2, other, "s"))
+            database.finalize_alert(2, "a@example.com", other, "s", False, "smtp down")
+            self.assertEqual(database.handled_ips(), {sibling_a})
+            keys = [(3, sibling_b), (4, other)]
+            handled = database.handled_ips()
+            skipped = crowdsec_main.add_handled_subnets(keys, database.batch_check_processed_alerts(keys), handled)
+            self.assertEqual(skipped, {(3, sibling_b)})
+            # Retention compacts the row into a tombstone; the subnet stays reported.
+            self._age_all(400)
+            database.cleanup_old_records(365)
+            handled = database.handled_ips()
+            self.assertEqual(handled, {sibling_a})
+            skipped = crowdsec_main.add_handled_subnets(keys, database.batch_check_processed_alerts(keys), handled)
+            self.assertEqual(skipped, {(3, sibling_b)})
 
     def test_cleanup_disabled_with_zero_retention_changes_nothing(self):
         with self._fresh_db():
@@ -523,11 +579,18 @@ class DatabaseHardeningTest(unittest.TestCase):
                     "INSERT INTO abuse_contacts_cache (ip_prefix, abuse_contact, updated_at) "
                     "VALUES ('203.0.113.0', 'abuse@example.com', datetime('now', '-900 days'))"
                 )
-            self.assertTrue(database.spool_metric_points(["a", "b", "c"]))
+            self.assertTrue(outbox.spool_metric_points(["a", "b", "c"]))
             self.assertEqual(database.cleanup_old_records(365), (0, 1))
-            self.assertEqual(database.prune_metric_outbox(1, 0), 2)
-            self.assertEqual(database.count_metric_points(), 1)
+            self.assertEqual(outbox.prune_metric_outbox(1, 0), 2)
+            self.assertEqual(outbox.count_metric_points(), 1)
 
+    def test_outbox_file_is_private(self):
+        with self._fresh_db() as path:
+            self.assertTrue(outbox.spool_metric_points(["a"]))
+            for suffix in ("", "-wal", "-shm"):
+                sidecar = path.with_name(outbox.OUTBOX_FILENAME + suffix)
+                if sidecar.exists():
+                    self.assertEqual(sidecar.stat().st_mode & 0o077, 0, sidecar.name)
     def test_get_cached_abuse_contact_distinguishes_negative_cache(self):
         class FakeCursor:
             def __init__(self, row):
@@ -675,6 +738,25 @@ class CrowdsecHardeningTest(unittest.TestCase):
         # Each report's body list is scoped to its own IP.
         self.assertEqual(len(by_ip["1.1.1.1"]["decisions"]), 1)
         self.assertEqual(by_ip["2.2.2.2"]["decisions"][0]["value"], "2.2.2.2")
+
+    def test_ban_for_another_ip_does_not_inherit_alert_origin_data(self):
+        alerts = [
+            {
+                "id": 501,
+                "scenario": "http:scan",
+                "source": {"scope": "Ip", "ip": "1.1.1.1", "as_number": "64500", "cn": "DE"},
+                "decisions": [
+                    {"id": 1, "type": "ban", "scope": "Ip", "value": "1.1.1.1", "origin": "crowdsec"},
+                    {"id": 2, "type": "ban", "scope": "Ip", "value": "2.2.2.2", "origin": "crowdsec"},
+                ],
+            }
+        ]
+        with patch.object(crowdsec, "get_crowdsec_alerts", return_value=alerts):
+            decisions = crowdsec.get_crowdsec_decisions()
+        by_ip = {d["source"]["ip"]: d["source"] for d in decisions}
+        self.assertEqual(by_ip["1.1.1.1"]["as_number"], "64500")
+        self.assertNotIn("as_number", by_ip["2.2.2.2"])
+        self.assertNotIn("cn", by_ip["2.2.2.2"])
 
     def test_get_crowdsec_decisions_skips_capi_bans(self):
         # Community-blocklist bans (origin CAPI) are not our own observations
@@ -910,8 +992,8 @@ class DnsUtilsHardeningTest(unittest.TestCase):
 
 
 def _import_config_with_env(name: str, value: str) -> subprocess.CompletedProcess:
-    """Import app.config in a fresh interpreter with ``name=value`` and no settings file."""
-    env = {**os.environ, name: value, "SETTINGS_PATH": os.devnull}
+    """Import app.config in a fresh interpreter with ``name=value``."""
+    env = {**os.environ, name: value}
     return subprocess.run(
         [sys.executable, "-c", "from app import config"],
         check=False,
@@ -954,7 +1036,6 @@ class ConfigAutowhitelistTest(unittest.TestCase):
 
     def _value(self, value: str | None) -> str:
         env = {k: v for k, v in os.environ.items() if k != "AUTOWHITELIST"}
-        env["SETTINGS_PATH"] = os.devnull
         if value is not None:
             env["AUTOWHITELIST"] = value
         result = subprocess.run(
@@ -987,7 +1068,7 @@ class ConfigDerivedSettingsTest(unittest.TestCase):
             [sys.executable, "-c", f"from app import config; print({expr})"],
             check=False,
             cwd=_REPO_ROOT,
-            env={**base, "SETTINGS_PATH": os.devnull, **env},
+            env={**base, **env},
             capture_output=True,
             text=True,
             timeout=30,
@@ -1033,6 +1114,17 @@ class ConfigDerivedSettingsTest(unittest.TestCase):
         urled = self._config(expr, INFLUXDB_URL="https://flux.example.net:8443", INFLUXDB_PORT="8086")
         self.assertEqual(urled.stdout.strip(), "('flux.example.net', 8443, True)")
 
+    def test_questdb_ttl_below_one_day_stops_startup(self):
+        result = self._config("1", METRICS_BACKEND="questdb", QUESTDB_TTL="12h")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("QUESTDB_TTL", result.stderr)
+
+    def test_unknown_legacy_https_value_is_ignored_not_read_as_http(self):
+        expr = "config.INFLUXDB_USE_HTTPS"
+        result = self._config(expr, INFLUXDB_URL="flux.example.net", INFLUXDB_USE_HTTPS="maybe")
+        self.assertEqual(result.stdout.strip(), "True")
+        self.assertIn("Invalid INFLUXDB_USE_HTTPS", result.stderr)
+
     def test_unsupported_scheme_stops_startup(self):
         result = self._config("1", QUESTDB_URL="ftp://qdb.example.net")
         self.assertNotEqual(result.returncode, 0)
@@ -1044,6 +1136,42 @@ class ConfigDerivedSettingsTest(unittest.TestCase):
         self.assertEqual(self._config(expr, **questdb).stdout.strip(), "90")
         self.assertEqual(self._config(expr, DB_RETENTION_DAYS="0", **questdb).stdout.strip(), "0")
         self.assertEqual(self._config(expr).stdout.strip(), "365")
+
+    def test_unusable_url_parts_stop_startup(self):
+        for raw in ("https://user:pw@qdb.example.net", "qdb.example.net?x=1", "http://[nope]:9000", "bad host"):
+            with self.subTest(raw=raw):
+                result = self._config("1", QUESTDB_URL=raw)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("QUESTDB_URL", result.stderr)
+
+    def test_unparsable_legacy_port_is_reported_and_ignored(self):
+        result = self._config("config.INFLUXDB_PORT", INFLUXDB_URL="flux.example.net", INFLUXDB_PORT="abc")
+        self.assertEqual(result.stdout.strip(), "443", result.stderr)
+        self.assertIn("Invalid INFLUXDB_PORT", result.stderr)
+
+    def test_empty_settings_use_their_defaults(self):
+        expr = (
+            "(config.LOG_LEVEL, config.SMTP_SERVER, config.INFLUXDB_ORGANIZATION, config.INFLUXDB_BUCKET, "
+            "config.QUESTDB_TTL_DAYS, str(config.CROWDSEC_LAPI_CREDENTIALS_PATH))"
+        )
+        blank = dict.fromkeys(
+            ("LOG_LEVEL", "SMTP_SERVER", "INFLUXDB_ORGANIZATION", "INFLUXDB_BUCKET", "QUESTDB_TTL"), " "
+        )
+        result = self._config(expr, CROWDSEC_LAPI_CREDENTIALS_PATH="", **blank)
+        expected = "('INFO', 'smtp.example.com', 'myOrg', 'crowdsec', 365, '/etc/crowdsec/local_api_credentials.yaml')"
+        self.assertEqual(result.stdout.strip(), expected, result.stderr)
+
+    def test_log_level_is_normalized_and_validated(self):
+        self.assertEqual(self._config("config.LOG_LEVEL", LOG_LEVEL=" debug ").stdout.strip(), "DEBUG")
+        result = self._config("1", LOG_LEVEL="verbose")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("LOG_LEVEL", result.stderr)
+
+    def test_git_sha_falls_back_to_dev_for_an_empty_build_arg(self):
+        for value, expected in (("", "dev"), ("abc1234", "abc1234")):
+            with self.subTest(value=value):
+                result = self._config("__import__('app.version').version.GIT_SHA", GIT_SHA=value)
+                self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
 
 class ConfigSmtpSenderTest(unittest.TestCase):
@@ -1059,71 +1187,6 @@ class ConfigSmtpSenderTest(unittest.TestCase):
 
     def test_plain_address_is_accepted(self):
         self.assertEqual(self._import_config("abuse@example.net").returncode, 0)
-
-
-class ConfigEnvLoaderTest(unittest.TestCase):
-    """Covers the stdlib KEY=VALUE loader."""
-
-    def _load(self, content: str, *keys: str, preset: dict[str, str] | None = None, override: bool = True):
-        """Load ``content`` with ``keys`` unset (except ``preset``) and return their resulting values."""
-        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        path = tmp_dir / "settings.env"
-        path.write_text(content, encoding="utf-8")
-        with patch.dict(os.environ, preset or {}, clear=False):
-            for key in keys:
-                if key not in (preset or {}):
-                    os.environ.pop(key, None)
-            config.load_settings_env(path, override=override)
-            return {key: os.environ.get(key) for key in keys}
-
-    def test_skips_blank_lines_and_comments(self):
-        values = self._load("\n# full-line comment\nFOO=bar\n   \n# another comment\nBAZ=qux\n", "FOO", "BAZ")
-        self.assertEqual(values, {"FOO": "bar", "BAZ": "qux"})
-
-    def test_export_prefix_is_stripped(self):
-        self.assertEqual(self._load("export FOO=bar\n", "FOO"), {"FOO": "bar"})
-
-    def test_matching_quotes_are_stripped(self):
-        values = self._load('DOUBLE="hello"\nSINGLE=\'world\'\nMIXED="unterminated\n', "DOUBLE", "SINGLE", "MIXED")
-        # Mismatched/unterminated quoting is left as-is (no stripping).
-        self.assertEqual(values, {"DOUBLE": "hello", "SINGLE": "world", "MIXED": '"unterminated'})
-
-    def test_quoted_password_preserves_surrounding_whitespace(self):
-        values = self._load('SMTP_PASSWORD="  s3cr3t  "\n', "SMTP_PASSWORD")
-        self.assertEqual(values, {"SMTP_PASSWORD": "  s3cr3t  "})
-
-    def test_unquoted_value_is_stripped(self):
-        self.assertEqual(self._load("FOO=  spaced value  \n", "FOO"), {"FOO": "spaced value"})
-
-    def test_unquoted_value_strips_inline_comment(self):
-        self.assertEqual(self._load("FOO=bar # note\n", "FOO"), {"FOO": "bar"})
-
-    def test_unquoted_value_without_leading_space_keeps_hash(self):
-        self.assertEqual(self._load("FOO=a#b\n", "FOO"), {"FOO": "a#b"})
-
-    def test_quoted_value_with_hash_is_kept_verbatim(self):
-        values = self._load('SMTP_PASSWORD="s3cr3t # not a comment"\n', "SMTP_PASSWORD")
-        self.assertEqual(values, {"SMTP_PASSWORD": "s3cr3t # not a comment"})
-
-    def test_quoted_value_with_trailing_comment_loses_quotes_and_comment(self):
-        values = self._load("A=\"x # y\" # note\nB='z'  # note\n", "A", "B")
-        self.assertEqual(values, {"A": "x # y", "B": "z"})
-
-    def test_override_false_keeps_existing_environment_variable(self):
-        values = self._load("FOO=from_file\n", "FOO", preset={"FOO": "from_env"}, override=False)
-        self.assertEqual(values, {"FOO": "from_env"})
-
-    def test_override_true_replaces_existing_environment_variable(self):
-        values = self._load("FOO=from_file\n", "FOO", preset={"FOO": "from_env"}, override=True)
-        self.assertEqual(values, {"FOO": "from_file"})
-
-    def test_missing_file_is_not_an_error(self):
-        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        config.load_settings_env(tmp_dir / "does-not-exist.env", override=True)
-
-    def test_unreadable_settings_path_is_an_error(self):
-        with tempfile.TemporaryDirectory() as tmp_dir, self.assertRaises(IsADirectoryError):
-            config.load_settings_env(Path(tmp_dir), override=True)
 
 
 class _TtyStream(io.StringIO):
@@ -1281,13 +1344,31 @@ class ReviewFindingsTest(unittest.TestCase):
         self.assertEqual(config.normalize_asn(None), "")
 
     def test_normalize_ip_rejects_ranges_but_keeps_single_hosts(self):
-        self.assertEqual(crowdsec._normalize_ip("203.0.113.5"), "203.0.113.5")
-        self.assertEqual(crowdsec._normalize_ip("203.0.113.5/32"), "203.0.113.5")
-        self.assertEqual(crowdsec._normalize_ip("2001:db8::1/128"), "2001:db8::1")
+        self.assertEqual(reportbody.single_host_ip("203.0.113.5"), "203.0.113.5")
+        self.assertEqual(reportbody.single_host_ip("203.0.113.5/32"), "203.0.113.5")
+        self.assertEqual(reportbody.single_host_ip("2001:db8::1/128"), "2001:db8::1")
         # A range must not collapse to its network address.
-        self.assertIsNone(crowdsec._normalize_ip("203.0.113.0/24"))
-        self.assertIsNone(crowdsec._normalize_ip("2001:db8::/48"))
-        self.assertIsNone(crowdsec._normalize_ip("not-an-ip"))
+        self.assertIsNone(reportbody.single_host_ip("203.0.113.0/24"))
+        self.assertIsNone(reportbody.single_host_ip("2001:db8::/48"))
+        self.assertIsNone(reportbody.single_host_ip("not-an-ip"))
+
+    def test_get_alert_ip_ignores_a_top_level_value_that_is_no_address(self):
+        self.assertEqual(crowdsec_main.get_alert_ip({"value": "N/A", "scope": "Ip"}), "unknown")
+        self.assertEqual(crowdsec_main.get_alert_ip({"value": "not-an-ip", "scope": "Ip"}), "unknown")
+
+    def test_get_crowdsec_decisions_replaces_null_and_empty_ban_fields(self):
+        alert = {
+            "id": 5,
+            "scenario": "crowdsecurity/ssh-bf",
+            "source": {"ip": "8.8.8.8", "scope": None},
+            "decisions": [{"value": "8.8.8.8", "scenario": None, "origin": "", "scope": None}],
+        }
+        with patch.object(crowdsec, "get_crowdsec_alerts", return_value=[alert]):
+            decision = crowdsec.get_crowdsec_decisions()[0]
+        self.assertEqual(decision["scenario"], "crowdsecurity/ssh-bf")
+        self.assertEqual(decision["origin"], "crowdsec")
+        self.assertEqual(decision["scope"], "Ip")
+        self.assertEqual(decision["source"]["scope"], "Ip")
 
     def test_get_alert_ip_does_not_collapse_a_range_decision(self):
         self.assertEqual(
@@ -1450,11 +1531,8 @@ class ReviewFindingsTest(unittest.TestCase):
         self.assertIn('ENTRYPOINT ["/usr/bin/tini", "--", "./entrypoint.sh"]', dockerfile)
         self.assertNotIn("init: true", (_REPO_ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8"))
         # The metrics heartbeat is only required where the entrypoint starts the loop.
-        self.assertIn(
-            '[ -n "${METRICS_BACKEND:-}" ] && [ "${METRICS_BACKEND}" != "none" ]',
-            _ENTRYPOINT.read_text(encoding="utf-8"),
-        )
-        self.assertIn('test -n "${METRICS_BACKEND:-}" && test "${METRICS_BACKEND}" != none', dockerfile)
+        self.assertIn('[ "${METRICS_BACKEND_NORM}" != "none" ]', _ENTRYPOINT.read_text(encoding="utf-8"))
+        self.assertIn('if test "$metrics_max" -gt 0; then', dockerfile)
 
 
 _XARF_SCHEMA_DIR = Path(__file__).resolve().parent / "fixtures" / "xarf-v4.2.0" / "schemas" / "v4"
@@ -1655,6 +1733,14 @@ class ReportBodyHardeningTest(unittest.TestCase):
         self.assertNotIn("folded-secret", redacted)
         self.assertNotIn("c=d", redacted)
         self.assertIn("User-Agent: curl", redacted)
+        lf_folded = reportbody._redact_header_lines("Authorization:\n   Bearer secret\nUser-Agent: curl")
+        self.assertNotIn("secret", lf_folded)
+        self.assertIn("User-Agent: curl", lf_folded)
+
+    def test_redact_uri_survives_unparseable_urls(self):
+        for value in ("http://[bad/reset?token=secret", "//[bad?token=secret"):
+            with self.subTest(value=value):
+                self.assertNotIn("secret", reportbody._redact_uri(value))
 
     def test_xarf_report_requires_an_incident_time_and_never_invents_one(self):
         base = {"id": 1, "scenario": "crowdsecurity/http-probing", "source": {"ip": "198.51.100.7"}}
@@ -1733,6 +1819,12 @@ class ReportBodyHardeningTest(unittest.TestCase):
             large_value[: reportbody.MAX_FIELD_LENGTH],
         )
 
+    def test_session_id_and_jwt_keys_are_redacted_but_similar_keys_are_not(self):
+        for key in ("session_id", "Session-Id", "jwt", "JWT"):
+            self.assertTrue(reportbody._is_sensitive_key(key), key)
+            self.assertEqual(reportbody._redact_context_value(key, "x"), "[REDACTED]", key)
+        for key in ("session_ids", "jwt_issuer", "session_count"):
+            self.assertFalse(reportbody._is_sensitive_key(key), key)
     def test_extract_context_details_aligns_longer_labels(self):
         # source_ip and SourceRange are suppressed (redundant with INCIDENT/NETWORK).
         # Only non-suppressed keys must align at the same column.
@@ -1872,6 +1964,15 @@ class EntrypointHardeningTest(_EntrypointSandbox, unittest.TestCase):
         result = self._run_entrypoint({"RUN_EVERY_HOUR": "6"})
         self.assertIn("max jitter 300s", result.stdout)
 
+    def test_jitter_cap_is_stated_identically_in_arithmetic_log_line_and_docs(self):
+        # app/ has no jitter constant, so the entrypoint's three statements of the cap must agree.
+        script = _ENTRYPOINT.read_text(encoding="utf-8")
+        arithmetic = re.search(r'"\$\{max_jitter\}" -gt (\d+) \]', script)
+        logged = re.search(r"capped at (\d+)s\)", script)
+        docs = (_REPO_ROOT.parent / "docs" / "abuse-reporter" / "configuration.md").read_text(encoding="utf-8")
+        documented = re.search(r"min\(interval / 10, (\d+)\)", docs)
+        self.assertTrue(arithmetic and logged and documented)
+        self.assertEqual({arithmetic[1], logged[1], documented[1]}, {arithmetic[1]})
     def test_entrypoint_rejects_oversized_numbers_and_accepts_the_maximum(self):
         # An oversized value would overflow bash arithmetic; the bound is checked as a string.
         seconds = 31536000
@@ -2075,6 +2176,10 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
         _proc, limits = self._health_limits(RUN_INTERVAL="08", METRICS_BACKEND="influxdb2")
         self.assertEqual(limits, [8 + 0 + 7200, 700, 10 * 60 + 300])
 
+    def test_metrics_backend_is_normalized_like_the_application(self):
+        _proc, limits = self._health_limits(METRICS_BACKEND=" NONE ")
+        self.assertEqual(limits[2], 0)
+
     def test_removed_settings_warn_once_and_do_not_change_the_limits(self):
         removed = (
             "HEALTHCHECK_MAX_AGE_SECONDS",
@@ -2100,7 +2205,7 @@ class EntrypointSupervisionTest(_EntrypointSandbox, unittest.TestCase):
         script = match.group(1).replace("\\\n", "\n")
         script = re.sub(r"/(data|tmp)/", lambda m: f"{self.data if m[1] == 'data' else self.run_dir}/", script)
         shell = shutil.which("dash") or "sh"
-        # RUN_EVERY_HOUR=12 outlives the old fixed 8 h limit; leading zeros must stay decimal.
+        # RUN_EVERY_HOUR=12 outlives a fixed 8 h limit; leading zeros must stay decimal.
         _proc, _limits = self._health_limits(RUN_EVERY_HOUR="12", METRICS_BACKEND="none")
         self._helper_pid("api_heartbeat.pid")
         for name in ("heartbeat", "api_heartbeat"):

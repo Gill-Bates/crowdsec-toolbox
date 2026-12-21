@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/app/heartbeat.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
@@ -13,10 +14,10 @@ that file to detect a prolonged LAPI outage between main processing runs.
 """
 
 import logging
-import os
 import sys
 from pathlib import Path
 
+from app.config import LOG_LEVEL
 from app.crowdsec import check_lapi_health
 from app.logger import print_debug, setup_logging
 
@@ -35,7 +36,7 @@ def run_heartbeat() -> bool:
     HEALTHCHECK a contradictory signal and hide mount/permission problems.
     The file is only refreshed on success, so a stale file signals an outage.
     """
-    setup_logging(os.environ.get("LOG_LEVEL", "INFO"))
+    setup_logging(LOG_LEVEL)
 
     healthy = check_lapi_health()
 

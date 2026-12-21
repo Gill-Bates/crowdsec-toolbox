@@ -4,8 +4,8 @@
 # app
 
 ## Purpose
-The application package. `main.py` drives it: `config` loads
-`settings.env` → `main.warn_insecure_transport()` warns about an unencrypted
+The application package. `main.py` drives it: `config` reads the
+process environment → `main.warn_insecure_transport()` warns about an unencrypted
 or unverified InfluxDB connection → `crowdsec` fetches alerts from the LAPI →
 `influxdb.format_influxdb_line_protocol()` formats the shared payload →
 `main._send()` writes it to the selected backend. InfluxDB verifies TLS during
@@ -19,11 +19,11 @@ banner are support modules.
 ## Key Files
 | File | Description |
 |------|-------------|
-| `__init__.py` | Empty package marker; contains only a comment, no re-exports |
+| `__init__.py` | Empty package marker (file header only), no re-exports |
 | `banner.py` | `print_banner()`, the startup banner (shared copy, see below) |
-| `derived.py` | Pure functions for values that used to be settings: timeout ladder, payload-scaled write timeout, event window, URL endpoint split; bounds are a safety net |
+| `derived.py` | Pure functions for runtime values derived from observable facts: timeout ladder, payload-scaled write timeout, event window, URL endpoint split; bounds are a safety net |
 | `settings_compat.py` | Names removed or deprecated variables in one warning each; run by the entrypoint at start, `main.py` repeats it only when the marker `SETTINGS_CHECKED` is absent; never imports `app.config` |
-| `config.py` | Reads `settings.env` via a small stdlib parser and exposes module-level constants |
+| `config.py` | Reads the process environment and exposes module-level constants |
 | `crowdsec.py` | Binds `gillbates-crowdsec-lapi-client` to the exporter's settings (`_build_lapi_client()`), plus hostname and the abuse-contact **stub**; `/alerts?has_active_decision` for the alert export and `/alerts?since` plus `LapiClient.fetch_alert_details()` for the event export, where missing event detail becomes a `CrowdSecIncompleteFetchError` |
 | `events.py` | Per-event export: flattens each alert's `events[].meta` list and builds line protocol for `EVENTS_TABLE`; escapes through the package helpers and reuses `parse_timestamp_ns()` from `influxdb.py` |
 | `influxdb.py` | Binds `gillbates-influxdb-client`: hardened TLS context, the exporter's own line-protocol assembly (shared with QuestDB), the `start_at` parser `parse_timestamp_ns()` (float arithmetic kept on purpose: the value is part of the dedup key, so exact integer arithmetic would duplicate every stored point once) and `send_to_influxdb()` |
@@ -38,19 +38,17 @@ None.
 ## For AI Agents
 
 ### Working In This Directory
-- **`config.py` runs work at import time**: `load_settings_env(override=True)`,
-  a small stdlib KEY=VALUE parser. Importing this module from a test or a
-  helper script therefore reads and overrides process environment variables
-  from `settings.env`; there is no lazy-loading entry point.
-- `INFLUXDB_TOKEN` and every other setting are read directly from
-  `settings.env` as plaintext. `settings.env` is gitignored; never commit it
-  or copy its values elsewhere.
+- **`config.py` loads and validates the process environment at import time.**
+
+- `INFLUXDB_TOKEN` and every other setting are read as plaintext from the process environment
+  (the container gets it from `settings.env` through Compose `env_file`). `settings.env` is
+  gitignored; never commit it or copy its values elsewhere.
 - `SENSITIVE_KEYS`-style filtering does not exist here: this project sends no
   mail, so there is no `SMTP_PASSWORD` handling to speak of.
 - `influxdb.py` writes through `gillbates-influxdb-client` with a hardened TLS context
   (TLS 1.2 to 1.3, `INFLUXDB_CIPHERS`); `allow_insecure=True` keeps plain HTTP and
-  `INFLUXDB_VALIDATE_CERTIFICATE=false` a warning instead of a config error. Errors map back
-  to the old log wording (`InfluxDB API error: <status> - <body>`, `SSL/TLS error`,
+  `INFLUXDB_VALIDATE_CERTIFICATE=false` a warning instead of a config error. Errors map to
+  the log wording (`InfluxDB API error: <status> - <body>`, `SSL/TLS error`,
   `Connection error to InfluxDB`). Escaping goes through the package's `escape_tag()` /
   `escape_string_field()`; a backslash before a separator raises `ValueError`, which the
   alert and event builders turn into a skipped record (run rated 1). Field values stay
@@ -78,20 +76,20 @@ None.
   same-ID events from different instances stay separate. Empty tag values are
   dropped, since line protocol cannot express them.
 - QuestDB retention, deduplication and downsampling are declared from
-  `questdb.py` (`ensure_questdb_table()`, `questdb_rollup_baseline()`,
+  `questdb.py` (`ensure_questdb_table()`,
   `apply_questdb_retention()`: rollup, raw TTL, then state) via the `/exec` SQL endpoint. The table gate
   runs before the first write and a failure blocks it (cached per table and key
   set per process; only transport errors, 5xx and 429 are retried). TTL and
   downsampling run after the write, which is already stored. Failed retention
   or rollup setup makes `main()` exit `1` without resending. A rollup that is
   still refreshing keeps the full raw TTL and does not fail the run.
-- `apply_questdb_retention()` applies the raw table TTL; a failed
-  view TTL or rollup verification returns the full `QUESTDB_TTL`, so the raw
-  window is not shortened until the rollup view is valid and caught up.
-- A `RollupSpec`'s `dimensions` must stay a subset of that table's dedup keys:
+- `apply_questdb_retention()` runs the package's `RetentionEngine` and returns `False` only when it
+  fails. The full `QUESTDB_TTL` stays on the raw table until the rollup view is valid and caught up.
+  `QUESTDB_TTL` below one day is a config error: the package counts whole days and 0 lifts the TTL.
+- A `Rollup`'s `dimensions` must stay a subset of that table's dedup keys:
   QuestDB rejects a materialized view whose non-aggregate columns are not. That
-  is why the events table has `ROLLUP = None` — its keys are `timestamp`,
-  `host`, `alert_id` and `event_seq`.
+  is why the events table gets no rollup (`main._send()` defaults to `rollup=False`) — its keys are
+  `timestamp`, `host`, `alert_id` and `event_seq`.
 
 ### Testing Requirements
 Offline tests live in `../tests/`; do not add tests that need the network.
@@ -119,13 +117,12 @@ gate; a real run needs CrowdSec and the configured metrics backend reachable.
 
 ### Internal
 - `../main.py` — the only caller; owns the whole control flow
-- `../settings.env` — read by `config.py`
 
 ### External
 - `gillbates-crowdsec-lapi-client`, `gillbates-influxdb-client` and
   `gillbates-questdb-client` come from `[project].dependencies` (they bring `httpx2`); stdlib
   `socket` / `re`. `config.py` uses the
-  stdlib and the questdb package's `DownsamplingProfile` and TTL helpers; `logger.py` needs only the external `gillbates-logging` package (stdlib-only itself) (no `python-dotenv` or `colorama`).
+  stdlib and the questdb package's `parse_ttl()` and `ttl_days()`; `logger.py` needs only the external `gillbates-logging` package (stdlib-only itself) (no `python-dotenv` or `colorama`).
 - A reachable CrowdSec Local API and valid watcher credentials
 
 <!-- MANUAL: Any manually added notes below this line are preserved on regeneration -->
@@ -133,4 +130,4 @@ gate; a real run needs CrowdSec and the configured metrics backend reachable.
 - **Log layout.** `logger.py` renders `<UTC time> | LEVEL | <source> | message` on a single line (see `docs/reference/log-format.md`); WARNING and above go to stderr, colour only on a TTY with `NO_COLOR` unset. The two no-data messages use `💤`; do not add multi-line output or summary tables.
 
 ### Code shared with the abuse reporter
-`banner.py` (`print_banner`), `version.py`, the `settings.env` parser and the QuestDB downsampling constants in `config.py` are deliberate copies of the sibling tool's code, never imports. The QuestDB client (`/exec` retries, dedup gate, version check, TTL, rollup retention) is no longer copied: it comes from the external `gillbates-questdb-client` package and `app/questdb.py` / `app/metrics.py` only bind it to the tool's settings and log helpers. Change one copy only together with the other: `.github/scripts/test_shared_code.py` compares them by AST and fails on drift.
+`banner.py` (`print_banner`) and the QuestDB downsampling constants in `config.py` are deliberate copies of the sibling tool's code, never imports. The QuestDB client (`/exec` retries, dedup gate, version check, TTL, rollup retention) is no longer copied: it comes from the external `gillbates-questdb-client` package and `app/questdb.py` here and `app/metrics.py` in the abuse reporter (which has no such file here) only bind it to the tool's settings and log helpers. Change one copy only together with the other: `.github/scripts/test_shared_code.py` compares them by AST and fails on drift.

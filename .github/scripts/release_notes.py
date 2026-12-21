@@ -55,14 +55,15 @@ def render_trivy_section(reports: list[tuple[str, Path]]) -> str:
             trivy_report.prove_coverage(report, ["os-pkgs", "lang-pkgs"], None)
         except trivy_report.ScanError as error:
             raise ReleaseNotesError(f"Trivy report for {label}: {error}") from error
-        findings = trivy_report.collect_findings(report)
-        critical = sum(1 for finding in findings if finding[0] == "CRITICAL")
+        ignorefile = Path(".trivyignore")
+        ignores = trivy_report.load_ignores(ignorefile) if ignorefile.is_file() else frozenset()
+        findings = trivy_report.collect_findings(report, ignores)
         packages = sum(
             len(result["Packages"])
             for result in trivy_report.results_of(report)
             if result.get("Class") in ("os-pkgs", "lang-pkgs") and isinstance(result.get("Packages"), list)
         )
-        verdict = trivy_report.verdict_line(critical, len(findings) - critical)
+        verdict = trivy_report.verdict_line(findings, vuln_scan=True)
         rows.append(f"| `{label}` | {verdict} | {packages} |")
     header = ["| Image | Result | Packages scanned |", "|---|---|---|"]
     return "\n".join([*header, *rows, "", trivy_report.SCOPE_LINE])
@@ -70,44 +71,56 @@ def render_trivy_section(reports: list[tuple[str, Path]]) -> str:
 
 def compose_release_notes(
     version: str,
-    abuse_changelog: str,
-    metrics_changelog: str,
+    changelogs: dict[str, str],
     cloc: str,
     trivy_reports: list[tuple[str, Path]],
 ) -> str:
-    """Combine matching tool sections, the Trivy verdicts and the cloc statistics."""
+    """Combine matching tool sections (keyed by tool name), the Trivy verdicts and the cloc statistics."""
     if VERSION_RE.fullmatch(version) is None:
         raise ReleaseNotesError(f"invalid release version: {version!r}")
-    abuse_heading, abuse_body = extract_release_section(abuse_changelog, version, "abuse reporter changelog")
-    metrics_heading, metrics_body = extract_release_section(metrics_changelog, version, "metrics exporter changelog")
-    if abuse_heading != metrics_heading:
+    if not changelogs:
+        raise ReleaseNotesError("no tool changelog given")
+    sections = {
+        tool: extract_release_section(text, version, f"{tool} changelog") for tool, text in sorted(changelogs.items())
+    }
+    headings = {heading for heading, _ in sections.values()}
+    if len(headings) != 1:
         raise ReleaseNotesError("the tool changelogs have different release dates or headings")
     cloc_body = cloc.strip()
     if not cloc_body:
         raise ReleaseNotesError("cloc output is empty")
 
     trivy_body = render_trivy_section(trivy_reports)
+    tool_parts = "".join(f"### {tool.replace('-', ' ').title()}\n\n{body}\n\n" for tool, (_, body) in sections.items())
     return (
-        f"{abuse_heading}\n\n"
-        f"### Abuse Reporter\n\n{abuse_body}\n\n"
-        f"### Metrics Exporter\n\n{metrics_body}\n\n"
+        f"{headings.pop()}\n\n"
+        f"{tool_parts}"
         f"### Security Scan (Trivy)\n\n{trivy_body}\n\n"
         f"### Code Statistics (cloc)\n\n```\n{cloc_body}\n```\n"
     )
 
 
-def parse_trivy_report(value: str) -> tuple[str, Path]:
+def parse_labeled_path(value: str) -> tuple[str, Path]:
     label, separator, path = value.partition("=")
     if not separator or not label or not path:
         raise argparse.ArgumentTypeError("expected LABEL=PATH")
     return label, Path(path)
 
 
+parse_trivy_report = parse_labeled_path
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--abuse-changelog", type=Path, required=True)
-    parser.add_argument("--metrics-changelog", type=Path, required=True)
+    parser.add_argument(
+        "--changelog",
+        action="append",
+        type=parse_labeled_path,
+        required=True,
+        metavar="TOOL=PATH",
+        help="Changelog of one tool; repeat for every tool",
+    )
     parser.add_argument("--cloc-file", type=Path, required=True)
     parser.add_argument(
         "--trivy-report",
@@ -130,8 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         notes = compose_release_notes(
             args.version,
-            args.abuse_changelog.read_text(encoding="utf-8"),
-            args.metrics_changelog.read_text(encoding="utf-8"),
+            {tool: path.read_text(encoding="utf-8") for tool, path in args.changelog},
             args.cloc_file.read_text(encoding="utf-8"),
             args.trivy_report,
         )

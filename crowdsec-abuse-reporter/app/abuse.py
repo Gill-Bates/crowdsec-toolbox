@@ -2,8 +2,10 @@
 #
 # crowdsec-abuse-reporter/app/abuse.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
+import contextlib
 from email.message import Message
 from email.mime.base import MIMEBase
 
@@ -138,7 +140,9 @@ def send_abuse_mail(
         log=log,
     )
     if result.ok:
-        _log_refusals(result.report)
+        # A logging failure must not turn an accepted mail into a retryable failure.
+        with contextlib.suppress(Exception):
+            _log_refusals(result.report)
         # The caller (process_single_alert) logs success.
         return True, None
     return False, result.error

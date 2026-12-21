@@ -52,11 +52,12 @@ class PruneReplacedTest(unittest.TestCase):
 
     def test_already_gone_counts_as_deleted_other_errors_fail(self):
         gone = _digest("a")
+        tags = {"metrics-exporter-latest": (_digest("b"), [])}
         with contextlib.redirect_stderr(io.StringIO()):
-            deleted, _ = prune_replaced.prune(_FakeRegistry({}, delete_status=404), [gone])
+            deleted, _ = prune_replaced.prune(_FakeRegistry(tags, delete_status=404), [gone])
         self.assertEqual(deleted, [gone])
         with self.assertRaises(prune_replaced.PruneError):
-            prune_replaced.prune(_FakeRegistry({}, delete_status=403), [gone])
+            prune_replaced.prune(_FakeRegistry(tags, delete_status=403), [gone])
 
     def test_invalid_snapshot_deletes_nothing(self):
         for before in ([_digest("a"), "abuse-reporter-latest"], [None], {"digest": _digest("a")}):
@@ -64,6 +65,13 @@ class PruneReplacedTest(unittest.TestCase):
             with self.subTest(before=before), self.assertRaises(prune_replaced.PruneError):
                 prune_replaced.prune(registry, before)
             self.assertEqual(registry.deleted, [])
+
+    def test_empty_current_tags_with_a_snapshot_delete_nothing(self):
+        registry = _FakeRegistry({})
+        with self.assertRaises(prune_replaced.PruneError):
+            prune_replaced.prune(registry, [_digest("a")])
+        self.assertEqual(registry.deleted, [])
+        self.assertEqual(prune_replaced.prune(registry, []), ([], []))
 
     def test_transport_failures_become_prune_errors_and_close_the_connection(self):
         broken = mock.Mock()
@@ -89,6 +97,21 @@ class PruneReplacedTest(unittest.TestCase):
         ):
             prune_replaced.login("owner/crowdsec-toolbox")
         answer.close.assert_called_once()
+
+    def test_snapshot_token_cannot_delete(self):
+        answer = mock.Mock()
+        answer.getresponse.return_value.status = 200
+        answer.getresponse.return_value.read.return_value = b'{"token": "t"}'
+        scopes = {}
+        for delete in (False, True):
+            with (
+                mock.patch.object(prune_replaced.http.client, "HTTPSConnection", return_value=answer),
+                mock.patch.dict("os.environ", {"DOCKERHUB_USERNAME": "u", "DOCKERHUB_TOKEN": "p"}),
+            ):
+                prune_replaced.login("owner/crowdsec-toolbox", delete=delete)
+            scopes[delete] = answer.request.call_args.args[1]
+        self.assertNotIn("delete", scopes[False])
+        self.assertIn("delete", scopes[True])
 
     def test_missing_environment_is_reported_not_raised(self):
         errors = io.StringIO()

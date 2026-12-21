@@ -2,6 +2,7 @@
 #
 # crowdsec-metrics-exporter/main.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
@@ -43,7 +44,6 @@ from app.crowdsec import (
     short_scenario,
 )
 from app.events import DEDUP_KEYS as EVENT_DEDUP_KEYS
-from app.events import ROLLUP as EVENT_ROLLUP
 from app.events import build_event_lines
 from app.influxdb import (
     format_influxdb_line_protocol,
@@ -57,11 +57,9 @@ from app.logger import (
     print_warning,
 )
 from app.questdb import (
-    RollupSpec,
     apply_questdb_retention,
     ensure_questdb_table,
     ensure_questdb_version,
-    questdb_rollup_baseline,
     send_to_questdb,
 )
 from app.settings_compat import CHECKED_MARKER, removed_setting_messages
@@ -79,20 +77,6 @@ ALERT_DEDUP_KEYS = (
     "as_number",
     "country",
     "scenario",
-)
-
-# Downsampling rollup for the alert table. `ip_address` is deliberately not a
-# dimension: dropping the per-IP detail is what makes the long-term history
-# small, while "how many decisions per country and scenario" survives.
-# `latitude`/`longitude` are per-IP coordinates and meaningless once IPs are
-# collapsed, so they are not aggregated either.
-ALERT_ROLLUP = RollupSpec(
-    dimensions=("host", "country", "scenario"),
-    aggregates=(
-        ("decisions_count", "count", ""),
-        ("events_count_sum", "sum", "events_count"),
-        ("events_count_max", "max", "events_count"),
-    ),
 )
 
 
@@ -122,7 +106,7 @@ def _send(
     payload: str,
     table: str,
     dedup_keys: tuple[str, ...],
-    rollup: RollupSpec | None = None,
+    rollup: bool = False,
 ) -> SendStatus:
     """Write line protocol to the configured backend.
 
@@ -143,10 +127,9 @@ def _send(
     if not ensure_questdb_table(table, dedup_keys):
         print_error(f"QuestDB table {table!r} is not safely configured for idempotent exports; nothing was written")
         return SendStatus.NOT_WRITTEN
-    baseline_txn = questdb_rollup_baseline(table, rollup)
     if not send_to_questdb(payload):
         return SendStatus.NOT_WRITTEN
-    return SendStatus.OK if apply_questdb_retention(table, rollup, baseline_txn) else SendStatus.WRITTEN_UNCONFIGURED
+    return SendStatus.OK if apply_questdb_retention(table, include_rollup=rollup) else SendStatus.WRITTEN_UNCONFIGURED
 
 
 def _report_send(status: SendStatus, what: str) -> bool:
@@ -198,7 +181,7 @@ def export_events(hostname: str) -> bool:
     suffix = "..." if len(sample) > 100 else ""
     print_debug(f"  Sample event: {sample[:100]}{suffix}")
 
-    if not _report_send(_send("\n".join(lines), measurement, EVENT_DEDUP_KEYS, EVENT_ROLLUP), "events"):
+    if not _report_send(_send("\n".join(lines), measurement, EVENT_DEDUP_KEYS), "events"):
         return False
 
     print_success(f"Exported {len(lines)} events")
@@ -318,7 +301,7 @@ def main() -> int:
         is not None
     ]
     if len(lines) < len(alerts):
-        print_error(f"{len(alerts) - len(lines)} alert(s) skipped for lack of a usable timestamp")
+        print_error(f"{len(alerts) - len(lines)} alert(s) skipped for invalid data or lack of a usable timestamp")
         complete = False
 
     if lines:
@@ -330,7 +313,7 @@ def main() -> int:
 
         # No early return: a failing alert table must not block the independent
         # events table; the run still exits 1 below.
-        if _report_send(_send(line_protocol_data, measurement_name, ALERT_DEDUP_KEYS, ALERT_ROLLUP), "alerts"):
+        if _report_send(_send(line_protocol_data, measurement_name, ALERT_DEDUP_KEYS, True), "alerts"):
             print_success(f"Exported {len(lines)} alerts")
         else:
             complete = False

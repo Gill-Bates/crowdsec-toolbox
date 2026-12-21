@@ -1,0 +1,1 @@
+httpx2, gillbates_crowdsec_lapi_client, gillbates_influxdb_client, gillbates_github_release_checker, gillbates_logging, gillbates_questdb_client, gillbates_shutdown_handler

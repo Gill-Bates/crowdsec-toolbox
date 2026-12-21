@@ -54,8 +54,7 @@ both:
 | `country` | Shared country filter; multi-select with an **All** option |
 
 The visible `table` picker excludes tables ending in `_events`, downsampling
-rollup views (`*_rollup_<interval>_v<n>`) and internal tables such as
-`_crowdsec_downsampling`. Its default matches each tool's shipped
+rollup views and internal retention tables. Its default matches each tool's shipped
 `QUESTDB_TABLE`. If one QuestDB instance contains several alert-like tables,
 select the one used by the dashboard.
 

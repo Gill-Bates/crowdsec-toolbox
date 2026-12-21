@@ -12,11 +12,11 @@ coverage.
 ## Key Files
 | File | Description |
 |------|-------------|
-| `test_hardening.py` | 131 tests, the main suite; one class per app module it covers directly, plus `ReviewFindingsTest` and entrypoint/Dockerfile checks |
-| `test_main.py` | 46 tests for `app.main` helpers (IP/ID/confidence extraction, dedup, stats), the `AUTOWHITELIST` behaviour of `app/autowhitelist.py` and `WhitelistAsnTableOrderTest` (startup call order); see the class table below |
-| `test_metrics.py` | 90 tests for `app.metrics` and its `main.py` integration: line protocol, backend writes, the QuestDB version and dedup gates and TTL against a fake `/exec`, the metrics outbox, and the control-data-only property of SQLite in metrics mode |
-| `test_adaptive.py` | Bounds and direction of the derived runtime values (`app/adaptive.py`): LAPI timeout, detail cap, pacing, reap age, retention fallback and the backend URL parser |
-| `test_banner.py` | 3 tests: the version/metadata line is centred within the visual width of the banner; the release notice after the banner and its silent cases (offline, `gillbates_logging.version_check.fetch_latest_version` patched) |
+| `test_hardening.py` | 145 tests, the main suite; one class per app module it covers directly, plus `ReviewFindingsTest` and entrypoint/Dockerfile checks |
+| `test_main.py` | 52 tests for `app.main` helpers (IP/ID/confidence extraction, dedup, stats), the `AUTOWHITELIST` behaviour of `app/autowhitelist.py` and `WhitelistAsnTableOrderTest` (startup call order); see the class table below |
+| `test_metrics.py` | 101 tests for `app.metrics` and its `main.py` integration: line protocol, backend writes, the QuestDB version and dedup gates and TTL against a fake `/exec`, the metrics outbox, and the control-data-only property of SQLite in metrics mode |
+| `test_adaptive.py` | 13 tests: bounds and direction of the derived runtime values (`app/adaptive.py`): LAPI timeout, detail cap, pacing, reap age, retention fallback and the backend URL parser |
+| `test_banner.py` | 2 tests: the version/metadata line is centred within the visual width of the banner; the release notice of this repository follows the banner (`gillbates_github_release_checker.version_notice` patched) |
 
 ### Classes in `test_main.py`
 | Class | Covers |
@@ -40,7 +40,7 @@ coverage.
 | `SqliteControlDataOnlyTest` | With a backend enabled, SQLite stores control data only |
 | `MainMetricsFlowTest` | `main()` writes points and records `run_state`; a lost, pruned, gate or TTL failure fails the run, a deferred write does not |
 | `OutboxLimitsTest` | The derived spool bounds: age capped by the QuestDB retention, rows from free disk space and measured point size |
-| `MetricsOutboxTest` | The SQLite `metrics_outbox` spool: spool before write, delete after acknowledgement, bounds and saturation |
+| `MetricsOutboxTest` | The outbox file `metrics-outbox.db` (`app/outbox.py`): spool before write, delete after acknowledgement, bounds and saturation |
 
 ### Classes in `test_hardening.py`
 | Class | Covers |
@@ -55,10 +55,9 @@ coverage.
 | `ConfigAutowhitelistTest` | `AUTOWHITELIST` is on by default and parsed like the other boolean settings |
 | `ConfigWhitelistedNetworksTest` | An invalid `WHITELISTED_NETWORKS` entry stops startup; IPs and CIDR ranges are accepted |
 | `ConfigSmtpSenderTest` | A non-address `SMTP_SENDER` (empty, `Name <addr>`, no domain) stops startup (subprocess import) |
-| `DnsUtilsHardeningTest` | Resolver selection, plus one test that the GeoIP adapter binds `GEOIP_DIR`, the user agent and delegates to the package |
-| `ConfigEnvLoaderTest` | The stdlib `settings.env` parser of `app.config` (quoting, comments, `override`) |
+| `DnsUtilsHardeningTest` | Resolver selection |
 | `LoggerHardeningTest` | Tagging, TTY colour handling, control-character sanitising |
-| `ReviewFindingsTest` | Fixes from past code reviews, kept as explicit regressions — the largest class (20 tests); also the only coverage of `config.normalize_asn`, the claim failure path, and the entrypoint/Dockerfile text assertions |
+| `ReviewFindingsTest` | Fixes from past code reviews, kept as explicit regressions — the largest class (20 tests); also the only coverage of `config.normalize_asn`, the claim failure path, and the entrypoint/Dockerfile text assertions, and the GeoIP adapter binding (`GEOIP_DIR`, user agent, delegation to the package) |
 | `ReportBodyHardeningTest` | Body/X-ARF rendering, redaction, malformed input, line wrapping, and conformance of generated reports to the vendored XARF v4.2.0 schemas (`tests/fixtures/xarf-v4.2.0/`, needs the `jsonschema` dev dependency) |
 | `HeartbeatHardeningTest` | LAPI probe and heartbeat-file update semantics |
 | `EntrypointHardeningTest` | Asserts against `docker/entrypoint.sh` — partly executes it |
@@ -75,7 +74,8 @@ coverage.
 - Tests insert the project root on `sys.path` (`Path(__file__).resolve().parents[1]`)
   and import `from app import ...`. Run pytest from the project directory.
 - Prefer `unittest.mock.patch.object` on already-imported module attributes.
-  Re-importing `app.config` re-reads `settings.env` and can `SystemExit`.
+  Re-importing `app.config` re-reads the process environment and can `SystemExit`; tests that need
+  that run it in a subprocess.
 - `EntrypointHardeningTest` and `EntrypointSupervisionTest` are the only classes that shell out. Some of it greps
   `docker/entrypoint.sh` as text; the jitter validation tests execute a temporary
   copy with isolated data/runtime paths and stub `id`, `python` and `sleep`, so
@@ -88,7 +88,7 @@ coverage.
 cd crowdsec-abuse-reporter && python -m pytest          # full suite
 python -m pytest tests/test_hardening.py -k Database -q   # one area
 ```
-`pytest --collect-only -q` lists 270 tests across the four files above (counts per file: `test_hardening.py` 131, `test_main.py` 46, `test_metrics.py` 90, `test_banner.py` 3).
+`pytest --collect-only -q` lists 313 tests across the five files above (counts per file: `test_hardening.py` 145, `test_main.py` 52, `test_metrics.py` 101, `test_adaptive.py` 13, `test_banner.py` 2).
 
 Known gap: `reap_stale_pending()` is covered only inside the retention tests,
 and the claim/finalize protocol mainly by

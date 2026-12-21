@@ -2,9 +2,10 @@
 #
 # crowdsec-abuse-reporter/app/banner.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
-"""Print the startup banner. Only TITLE differs from the sibling tool's copy."""
+"""Startup banner: this tool supplies the logo, title and disclaimer; gillbates-logging does the rest."""
 
 import gillbates_logging
 
@@ -13,6 +14,7 @@ from .version import VERSION as _DEFAULT_VERSION
 
 TITLE = ">>> crowdsec-abuse-reporter | Automated Abuse Reporting <<<"
 RELEASE_REPO = "Gill-Bates/crowdsec-toolbox"
+DISCLAIMER = "Independent project; not affiliated with CrowdSec"
 
 _LOGO = r"""
     ______                       _______
@@ -24,15 +26,12 @@ _LOGO = r"""
 
 
 def print_banner(version: str | None = None, git_sha: str | None = None) -> None:
-    """Print the centered logo, metadata and the release notice; colour per the logging package."""
-    if version is None:
-        version = _DEFAULT_VERSION
-    if git_sha is None:
-        git_sha = _DEFAULT_GIT_SHA
-    gillbates_logging.print_banner(
+    """Print the startup banner with this tool's logo and title."""
+    gillbates_logging.print_app_banner(
         _LOGO,
         TITLE,
-        (f"v{version} ({git_sha[:7]}) | by Gill-Bates", "Independent project; not affiliated with CrowdSec"),
+        version=_DEFAULT_VERSION if version is None else version,
+        git_sha=_DEFAULT_GIT_SHA if git_sha is None else git_sha,
+        notes=(DISCLAIMER,),
         release_repo=RELEASE_REPO,
-        version=version,
     )

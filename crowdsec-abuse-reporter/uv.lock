@@ -186,17 +186,20 @@ wheels = [
 
 [[package]]
 name = "crowdsec-abuse-reporter"
-version = "1.1.0"
+version = "1.2.0"
 source = { virtual = "." }
 dependencies = [
     { name = "gillbates-crowdsec-lapi-client" },
     { name = "gillbates-geoip" },
+    { name = "gillbates-github-release-checker" },
     { name = "gillbates-influxdb-client" },
     { name = "gillbates-logging" },
     { name = "gillbates-public-ip" },
     { name = "gillbates-questdb-client" },
     { name = "gillbates-shutdown-handler" },
     { name = "gillbates-smtp-client" },
+    { name = "gillbates-sqlite-toolkit" },
+    { name = "gillbates-tsdb-sqlite" },
 ]
 
 [package.dev-dependencies]
@@ -212,14 +215,17 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "gillbates-crowdsec-lapi-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fcrowdsec-lapi-client&rev=gillbates-crowdsec-lapi-client-v0.2.0" },
-    { name = "gillbates-geoip", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fgeoip&rev=gillbates-geoip-v0.15.1" },
-    { name = "gillbates-influxdb-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Finfluxdb-client&rev=gillbates-influxdb-client-v0.15.0" },
-    { name = "gillbates-logging", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Flogging&rev=gillbates-logging-v0.14.1" },
-    { name = "gillbates-public-ip", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fpublic-ip&rev=gillbates-public-ip-v0.13.1" },
-    { name = "gillbates-questdb-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fquestdb-client&rev=gillbates-questdb-client-v0.17.1" },
-    { name = "gillbates-shutdown-handler", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fshutdown-handler&rev=gillbates-shutdown-handler-v0.14.1" },
-    { name = "gillbates-smtp-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsmtp-client&rev=gillbates-smtp-client-v0.13.1" },
+    { name = "gillbates-crowdsec-lapi-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fcrowdsec-lapi-client&rev=gillbates-crowdsec-lapi-client-v0.3.0" },
+    { name = "gillbates-geoip", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fgeoip&rev=gillbates-geoip-v0.16.0" },
+    { name = "gillbates-github-release-checker", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fgithub-release-checker&rev=gillbates-github-release-checker-v0.3.0" },
+    { name = "gillbates-influxdb-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Finfluxdb-client&rev=gillbates-influxdb-client-v0.17.0" },
+    { name = "gillbates-logging", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Flogging&rev=gillbates-logging-v0.17.0" },
+    { name = "gillbates-public-ip", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fpublic-ip&rev=gillbates-public-ip-v0.14.0" },
+    { name = "gillbates-questdb-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fquestdb-client&rev=gillbates-questdb-client-v0.21.0" },
+    { name = "gillbates-shutdown-handler", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fshutdown-handler&rev=gillbates-shutdown-handler-v0.15.1" },
+    { name = "gillbates-smtp-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsmtp-client&rev=gillbates-smtp-client-v0.14.0" },
+    { name = "gillbates-sqlite-toolkit", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsqlite-toolkit&rev=gillbates-sqlite-toolkit-v0.5.0" },
+    { name = "gillbates-tsdb-sqlite", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Ftsdb-sqlite&rev=gillbates-tsdb-sqlite-v0.2.1" },
 ]
 
 [package.metadata.requires-dev]
@@ -297,55 +303,73 @@ wheels = [
 
 [[package]]
 name = "gillbates-crowdsec-lapi-client"
-version = "0.2.0"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fcrowdsec-lapi-client&rev=gillbates-crowdsec-lapi-client-v0.2.0#df9f320d740cedd04fd990006405e124379ae80b" }
+version = "0.3.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fcrowdsec-lapi-client&rev=gillbates-crowdsec-lapi-client-v0.3.0#2c868aad2182604f62067aa24b7c1756f6b24e28" }
 dependencies = [
     { name = "httpx2" },
 ]
 
 [[package]]
 name = "gillbates-geoip"
-version = "0.15.1"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fgeoip&rev=gillbates-geoip-v0.15.1#b0fdcf23589208a41d4090e92ffc7cd143877963" }
+version = "0.16.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fgeoip&rev=gillbates-geoip-v0.16.0#2c868aad2182604f62067aa24b7c1756f6b24e28" }
 dependencies = [
     { name = "geoip2" },
 ]
 
 [[package]]
+name = "gillbates-github-release-checker"
+version = "0.3.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fgithub-release-checker&rev=gillbates-github-release-checker-v0.3.0#2c868aad2182604f62067aa24b7c1756f6b24e28" }
+
+[[package]]
 name = "gillbates-influxdb-client"
-version = "0.15.0"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Finfluxdb-client&rev=gillbates-influxdb-client-v0.15.0#df9f320d740cedd04fd990006405e124379ae80b" }
+version = "0.17.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Finfluxdb-client&rev=gillbates-influxdb-client-v0.17.0#2c868aad2182604f62067aa24b7c1756f6b24e28" }
 dependencies = [
     { name = "httpx2" },
 ]
 
 [[package]]
 name = "gillbates-logging"
-version = "0.14.1"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Flogging&rev=gillbates-logging-v0.14.1#b0fdcf23589208a41d4090e92ffc7cd143877963" }
+version = "0.17.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Flogging&rev=gillbates-logging-v0.17.0#2c868aad2182604f62067aa24b7c1756f6b24e28" }
 
 [[package]]
 name = "gillbates-public-ip"
-version = "0.13.1"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fpublic-ip&rev=gillbates-public-ip-v0.13.1#b0fdcf23589208a41d4090e92ffc7cd143877963" }
+version = "0.14.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fpublic-ip&rev=gillbates-public-ip-v0.14.0#2c868aad2182604f62067aa24b7c1756f6b24e28" }
 
 [[package]]
 name = "gillbates-questdb-client"
-version = "0.17.1"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fquestdb-client&rev=gillbates-questdb-client-v0.17.1#b0fdcf23589208a41d4090e92ffc7cd143877963" }
+version = "0.21.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fquestdb-client&rev=gillbates-questdb-client-v0.21.0#2c868aad2182604f62067aa24b7c1756f6b24e28" }
 dependencies = [
     { name = "httpx2" },
 ]
 
 [[package]]
 name = "gillbates-shutdown-handler"
-version = "0.14.1"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fshutdown-handler&rev=gillbates-shutdown-handler-v0.14.1#b0fdcf23589208a41d4090e92ffc7cd143877963" }
+version = "0.15.1"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fshutdown-handler&rev=gillbates-shutdown-handler-v0.15.1#f4aa6cf3d6728d1c653eb32811fd264cd47c397a" }
 
 [[package]]
 name = "gillbates-smtp-client"
-version = "0.13.1"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsmtp-client&rev=gillbates-smtp-client-v0.13.1#b0fdcf23589208a41d4090e92ffc7cd143877963" }
+version = "0.14.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsmtp-client&rev=gillbates-smtp-client-v0.14.0#2c868aad2182604f62067aa24b7c1756f6b24e28" }
+
+[[package]]
+name = "gillbates-sqlite-toolkit"
+version = "0.5.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsqlite-toolkit&rev=gillbates-sqlite-toolkit-v0.5.0#2c868aad2182604f62067aa24b7c1756f6b24e28" }
+
+[[package]]
+name = "gillbates-tsdb-sqlite"
+version = "0.2.1"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Ftsdb-sqlite&rev=gillbates-tsdb-sqlite-v0.2.1#da7507a5c0dbaf66ae6a2b801f21678c0ff34aac" }
+dependencies = [
+    { name = "gillbates-sqlite-toolkit" },
+]
 
 [[package]]
 name = "h11"

@@ -2,15 +2,16 @@
 #
 # crowdsec-metrics-exporter/tests/test_crowdsec.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 # LAPI fetch completeness (limit escalation, ceiling) and incomplete event details, over mocked HTTP.
 import io
 
+import gillbates_github_release_checker
 import httpx2
 import pytest
 from gillbates_crowdsec_lapi_client import LapiClient, LapiCredentials
-from gillbates_logging import version_check
 
 import main
 from app import banner, crowdsec
@@ -181,24 +182,20 @@ def test_banner_uses_colors_only_for_tty_and_prints_build_metadata(monkeypatch):
     assert "v1.2.3 (abcdef0) | by Gill-Bates" in output
 
 
-def test_banner_prints_release_notice_after_the_banner(monkeypatch, capsys):
-    monkeypatch.setattr(version_check, "fetch_latest_version", lambda _repo: "v1.10.0")
+def test_banner_prints_the_release_notice_of_this_repository_after_the_banner(monkeypatch, capsys):
+    calls = []
+
+    def notice(running, repo, *, use_color):
+        calls.append((running, repo, use_color))
+        return "NOTICE"
+
+    monkeypatch.setattr(gillbates_github_release_checker, "version_notice", notice)
     banner.print_banner("1.9.0", "abcdef012345")
     out = capsys.readouterr().out
-    url = "https://github.com/Gill-Bates/crowdsec-toolbox/releases/latest"
-    assert out.endswith(f"A new version is available: v1.10.0 (running: v1.9.0) - {url}\n\n")
-    assert "Independent project" in out.split("A new version")[0]
-    monkeypatch.setattr(version_check, "fetch_latest_version", lambda _repo: "v1.9.0")
-    banner.print_banner("1.9.0", "abcdef012345")
-    assert capsys.readouterr().out.endswith("Your version is up to date.\n\n")
-
-
-def test_release_lookup_is_silent_when_unavailable_or_dev(monkeypatch, capsys):
-    banner.print_banner("1.9.0", "abcdef012345")
-    assert capsys.readouterr().out.rstrip(" \n").endswith("not affiliated with CrowdSec")
-    monkeypatch.setattr(version_check, "fetch_latest_version", lambda _repo: pytest.fail("dev build must not fetch"))
-    banner.print_banner("dev", "dev")
-    assert capsys.readouterr().out.rstrip(" \n").endswith("not affiliated with CrowdSec")
+    head, _, tail = out.partition("\n\nNOTICE")
+    assert head.rstrip().endswith("not affiliated with CrowdSec")
+    assert tail == "\n\n"
+    assert calls == [("1.9.0", "Gill-Bates/crowdsec-toolbox", False)]
 
 
 def test_event_ceiling_exports_partial_events_and_main_exits_1(monkeypatch, main_env):
@@ -316,3 +313,15 @@ def test_missing_credentials_fail_with_the_operator_hint(monkeypatch, tmp_path):
     with pytest.raises(crowdsec.CrowdSecFetchError) as excinfo, crowdsec._build_lapi_client(10.0) as client:
         client.login()
     assert "CROWDSEC_LAPI_MACHINE_ID" in excinfo.value.hint
+
+
+def test_hostname_override_wins_and_is_stripped(monkeypatch):
+    monkeypatch.setattr(crowdsec, "HOSTNAME_OVERRIDE", "  edge-1 ")
+    assert crowdsec.get_hostname() == "edge-1"
+
+
+@pytest.mark.parametrize("override", ["a\nb", "a\rb", "a\x00b"])
+def test_hostname_override_with_control_characters_is_rejected(monkeypatch, override):
+    monkeypatch.setattr(crowdsec, "HOSTNAME_OVERRIDE", override)
+    with pytest.raises(ValueError, match="HOSTNAME_OVERRIDE"):
+        crowdsec.get_hostname()

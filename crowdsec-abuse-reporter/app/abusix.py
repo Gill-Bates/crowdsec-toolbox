@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/app/abusix.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 import ipaddress
@@ -53,6 +54,13 @@ class AbuseContactDnsError(RuntimeError):
     """Raised when the abuse contact lookup fails due to an operational DNS error."""
 
 
+def _unmap_ipv4(ip_obj):
+    # An IPv4-mapped IPv6 address would share the /48 key "::" and a nibble-form query.
+    if ip_obj.version == 6 and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
 def get_ip_prefix(ip: str) -> str | None:
     """
     Get the appropriate IP prefix for abuse contact cache key.
@@ -64,10 +72,10 @@ def get_ip_prefix(ip: str) -> str | None:
     Returns None for an invalid address.
     """
     try:
-        ip_obj = ipaddress.ip_address(ip)
+        ip_obj = _unmap_ipv4(ipaddress.ip_address(ip))
 
         if ip_obj.version == 4:
-            network = ipaddress.IPv4Network(f"{ip}/24", strict=False)
+            network = ipaddress.IPv4Network(f"{ip_obj}/24", strict=False)
             return str(network.network_address)
 
         # 6to4 and Teredo pack the real endpoint into the low bits, so a /48
@@ -92,10 +100,10 @@ def query_abuse_contact_dns(ip: str) -> str | None:
         AbuseContactDnsError: on an operational DNS failure (not NXDOMAIN/NoAnswer).
     """
     try:
-        ip_obj = ipaddress.ip_address(ip)
+        ip_obj = _unmap_ipv4(ipaddress.ip_address(ip))
 
         if ip_obj.version == 4:
-            reversed_ip = ".".join(reversed(ip.split(".")))
+            reversed_ip = ".".join(reversed(str(ip_obj).split(".")))
         else:
             reversed_ip = ".".join(reversed(ip_obj.exploded.replace(":", "")))
         query = f"{reversed_ip}.abuse-contacts.abusix.org"
@@ -105,7 +113,10 @@ def query_abuse_contact_dns(ip: str) -> str | None:
         try:
             answers = _resolver.resolve(query, "TXT")
             for rdata in answers:
-                contact = "".join(s.decode("utf-8") if isinstance(s, bytes) else s for s in rdata.strings).strip()
+                try:
+                    contact = "".join(s.decode("utf-8") if isinstance(s, bytes) else s for s in rdata.strings).strip()
+                except UnicodeDecodeError:
+                    continue
                 # Validate through the same path the send uses. The result is
                 # cached positively, so accepting anything containing '@' would
                 # pin an unsendable address for the whole cache TTL instead of

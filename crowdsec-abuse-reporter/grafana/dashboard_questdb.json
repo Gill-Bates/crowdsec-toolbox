@@ -512,7 +512,7 @@
                       "spec": {
                         "queryType": "sql",
                         "format": 1,
-                        "rawSql": "WITH country_counts AS (\n    SELECT\n        coalesce(nullif(country, ''), '(unknown)') AS country,\n        count() AS reports\n    FROM \"${table}\"\n    WHERE $__timeFilter(timestamp)\n      AND coalesce(nullif(host, ''), '(unknown)') IN (${host:sqlstring})\n      AND coalesce(nullif(scenario, ''), '(unknown)') IN (${scenario:sqlstring})\n      AND coalesce(nullif(country, ''), '(unknown)') IN (${country:sqlstring})\n    GROUP BY country\n),\nranked AS (\n    SELECT\n        country,\n        reports,\n        row_number() OVER (ORDER BY reports DESC) AS rn\n    FROM country_counts\n),\ngrouped AS (\n    SELECT\n        CASE\n            WHEN rn <= 5 THEN country\n            ELSE 'Other'\n        END AS country,\n        sum(reports) AS reports\n    FROM ranked\n    GROUP BY\n        CASE\n            WHEN rn <= 5 THEN country\n            ELSE 'Other'\n        END\n)\nSELECT\n    CASE\n        WHEN country = 'Other' THEN 'Other'\n        WHEN country ~ '^[A-Za-z]{2}$'\n             AND upper(country) NOT IN ('AP', 'ZZ')\n        THEN concat(\n            substring(\n                '🇦🇧🇨🇩🇪🇫🇬🇭🇮🇯🇰🇱🇲🇳🇴🇵🇶🇷🇸🇹🇺🇻🇼🇽🇾🇿',\n                2 * strpos(\n                    'ABCDEFGHIJKLMNOPQRSTUVWXYZ',\n                    substring(upper(country), 1, 1)\n                ) - 1,\n                2\n            ),\n            substring(\n                '🇦🇧🇨🇩🇪🇫🇬🇭🇮🇯🇰🇱🇲🇳🇴🇵🇶🇷🇸🇹🇺🇻🇼🇽🇾🇿',\n                2 * strpos(\n                    'ABCDEFGHIJKLMNOPQRSTUVWXYZ',\n                    substring(upper(country), 2, 1)\n                ) - 1,\n                2\n            )\n        )\n        ELSE '🌐'\n    END AS \"Country\",\n    reports AS \"Reports\"\nFROM grouped\nORDER BY \"Reports\" DESC;"
+                        "rawSql": "WITH country_counts AS (\n    SELECT\n        coalesce(nullif(country, ''), '(unknown)') AS country,\n        count() AS reports\n    FROM \"${table}\"\n    WHERE $__timeFilter(timestamp)\n      AND coalesce(nullif(host, ''), '(unknown)') IN (${host:sqlstring})\n      AND coalesce(nullif(scenario, ''), '(unknown)') IN (${scenario:sqlstring})\n      AND coalesce(nullif(country, ''), '(unknown)') IN (${country:sqlstring})\n      AND status IN ('sent', 'failed')\n    GROUP BY country\n),\nranked AS (\n    SELECT\n        country,\n        reports,\n        row_number() OVER (ORDER BY reports DESC) AS rn\n    FROM country_counts\n),\ngrouped AS (\n    SELECT\n        CASE\n            WHEN rn <= 5 THEN country\n            ELSE 'Other'\n        END AS country,\n        sum(reports) AS reports\n    FROM ranked\n    GROUP BY\n        CASE\n            WHEN rn <= 5 THEN country\n            ELSE 'Other'\n        END\n)\nSELECT\n    CASE\n        WHEN country = 'Other' THEN 'Other'\n        WHEN country ~ '^[A-Za-z]{2}$'\n             AND upper(country) NOT IN ('AP', 'ZZ')\n        THEN concat(\n            substring(\n                '🇦🇧🇨🇩🇪🇫🇬🇭🇮🇯🇰🇱🇲🇳🇴🇵🇶🇷🇸🇹🇺🇻🇼🇽🇾🇿',\n                2 * strpos(\n                    'ABCDEFGHIJKLMNOPQRSTUVWXYZ',\n                    substring(upper(country), 1, 1)\n                ) - 1,\n                2\n            ),\n            substring(\n                '🇦🇧🇨🇩🇪🇫🇬🇭🇮🇯🇰🇱🇲🇳🇴🇵🇶🇷🇸🇹🇺🇻🇼🇽🇾🇿',\n                2 * strpos(\n                    'ABCDEFGHIJKLMNOPQRSTUVWXYZ',\n                    substring(upper(country), 2, 1)\n                ) - 1,\n                2\n            )\n        )\n        ELSE '🌐'\n    END AS \"Country\",\n    reports AS \"Reports\"\nFROM grouped\nORDER BY \"Reports\" DESC;"
                       }
                     },
                     "refId": "A",
@@ -916,12 +916,12 @@
             "spec": {
               "queryType": "sql",
               "format": 1,
-              "rawSql": "SELECT table_name FROM tables() WHERE NOT table_name ~ '_events$' AND NOT table_name ~ '_rollup_[^_]+_v[0-9]+$' AND NOT table_name ~ '^_' ORDER BY table_name;"
+              "rawSql": "SELECT table_name FROM tables() WHERE NOT table_name ~ '_events$' AND NOT table_name ~ '_rollup_[^_]+_v[0-9a-f]+$' AND NOT table_name ~ '^_' ORDER BY table_name;"
             }
           },
           "regex": "",
           "sort": "alphabeticalAsc",
-          "definition": "SELECT table_name FROM tables() WHERE NOT table_name ~ '_events$' AND NOT table_name ~ '_rollup_[^_]+_v[0-9]+$' AND NOT table_name ~ '^_' ORDER BY table_name;",
+          "definition": "SELECT table_name FROM tables() WHERE NOT table_name ~ '_events$' AND NOT table_name ~ '_rollup_[^_]+_v[0-9a-f]+$' AND NOT table_name ~ '^_' ORDER BY table_name;",
           "options": [],
           "multi": false,
           "includeAll": false,

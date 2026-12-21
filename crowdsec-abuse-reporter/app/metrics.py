@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/app/metrics.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """Optional export of abuse-report outcomes to InfluxDB 2.x or QuestDB.
@@ -13,7 +14,6 @@ through gillbates-influxdb-client, QuestDB through gillbates-questdb-client.
 
 import shutil
 import socket
-import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
@@ -33,8 +33,11 @@ from gillbates_questdb_client import (
     LogSink,
     QuestDBClient,
     QuestDBConfig,
-    RetentionSettings,
-    RollupSpec,
+    QuestDBQueryError,
+    RetentionEngine,
+    RetentionPolicy,
+    RetentionStatus,
+    Rollup,
 )
 
 from app.config import (
@@ -48,10 +51,7 @@ from app.config import (
     METRICS_BACKEND,
     METRICS_ENABLED,
     QUESTDB_DOWNSAMPLING,
-    QUESTDB_DOWNSAMPLING_DISABLED_PROFILE,
     QUESTDB_DOWNSAMPLING_PROFILES,
-    QUESTDB_DOWNSAMPLING_SCHEMA_VERSION,
-    QUESTDB_DOWNSAMPLING_STATE_TABLE,
     QUESTDB_PASSWORD,
     QUESTDB_PORT,
     QUESTDB_TABLE,
@@ -63,16 +63,17 @@ from app.config import (
     QUESTDB_USERNAME,
     QUESTDB_VALIDATE_CERTIFICATE,
 )
-from app.database import (
-    DB_PATH,
+from app.database import DB_PATH
+from app.logger import print_config_info, print_database_error, print_debug, print_error, print_info, print_warning
+from app.outbox import (
+    OutboxError,
+    ack_metric_points,
     average_metric_point_bytes,
     count_metric_points,
-    delete_metric_points,
     load_metric_points,
     prune_metric_outbox,
     spool_metric_points,
 )
-from app.logger import print_config_info, print_database_error, print_debug, print_error, print_info, print_warning
 
 HOST_HOSTNAME_PATH = Path("/run/host/hostname")
 
@@ -197,7 +198,7 @@ def _influxdb_config() -> InfluxDBConfig:
         organization=INFLUXDB_ORGANIZATION,
         bucket=INFLUXDB_BUCKET,
         verify_certificate=INFLUXDB_VALIDATE_CERTIFICATE,
-        # Deliberate: plain HTTP or an unverified certificate is the operator's choice, as before.
+        # Deliberate: plain HTTP or an unverified certificate is the operator's choice.
         allow_insecure=True,
     )
 
@@ -230,9 +231,6 @@ def send_to_influxdb(payload: str) -> bool:
 
 def build_client(
     *,
-    downsampling: str = QUESTDB_DOWNSAMPLING,
-    ttl: str | None = QUESTDB_TTL,
-    ttl_days: int | None = QUESTDB_TTL_DAYS,
     transport=None,
     sleep=time.sleep,
 ) -> QuestDBClient:
@@ -248,16 +246,7 @@ def build_client(
             verify_certificate=QUESTDB_VALIDATE_CERTIFICATE,
         ),
         log=_LOG,
-        retention=RetentionSettings(
-            ttl=ttl,
-            ttl_days=ttl_days,
-            downsampling=downsampling,
-            profiles=QUESTDB_DOWNSAMPLING_PROFILES,
-            schema_version=QUESTDB_DOWNSAMPLING_SCHEMA_VERSION,
-            state_table=QUESTDB_DOWNSAMPLING_STATE_TABLE,
-            disabled_profile=QUESTDB_DOWNSAMPLING_DISABLED_PROFILE,
-            duplicate_cleanup_hint="See the duplicate cleanup runbook in docs/reference/metrics-backends.md",
-        ),
+        duplicate_cleanup_hint="See the duplicate cleanup runbook in docs/reference/metrics-backends.md",
         transport=transport,
         sleep=sleep,
     )
@@ -357,10 +346,9 @@ def write_points(lines: list[str], *, quiet: bool = False) -> WriteStatus:
                 f"QuestDB dedup on {QUESTDB_TABLE!r} could not be verified; {len(lines)} point(s) were not written. "
                 "See the duplicate cleanup runbook in docs/reference/metrics-backends.md"
             )
-        baseline_txn = questdb_rollup_baseline(QUESTDB_TABLE, ROLLUP)
         if not send_to_questdb(payload):
             return WriteStatus.NOT_WRITTEN
-        if not apply_questdb_retention(QUESTDB_TABLE, ROLLUP, baseline_txn):
+        if not apply_questdb_retention(QUESTDB_TABLE):
             status = WriteStatus.WRITTEN_TTL_FAILED
     elif METRICS_BACKEND == "influxdb2":
         if not send_to_influxdb(payload):
@@ -472,7 +460,7 @@ def _send_spooled(lines: list[str] | None, spooled: bool) -> WriteStatus:
 
     try:
         pending = load_metric_points(_FLUSH_BATCH_LIMIT)
-    except sqlite3.Error as e:
+    except OutboxError as e:
         raise MetricsOutboxError(f"Could not read the metrics outbox; points remain queued: {e}") from e
     if not pending:
         return WriteStatus.OK
@@ -486,10 +474,10 @@ def _send_spooled(lines: list[str] | None, spooled: bool) -> WriteStatus:
         )
         return WriteStatus.NOT_WRITTEN
 
-    delete_metric_points(ids)
+    ack_metric_points(max(ids))
     try:
         remaining = count_metric_points()
-    except sqlite3.Error as e:
+    except OutboxError as e:
         raise MetricsOutboxError(f"Could not count the remaining metrics outbox rows: {e}") from e
     if remaining:
         print_config_info(f"{remaining} spooled metrics point(s) left for the next run")
@@ -506,25 +494,36 @@ def ensure_questdb_table(table: str, keys: tuple[str, ...]) -> bool:
     return _CLIENT.ensure_table(table, keys)
 
 
-def questdb_rollup_baseline(table: str, rollup: RollupSpec | None) -> int | None:
-    """Base-table transaction of the rollup view before this run writes."""
-    return _CLIENT.rollup_baseline(table, rollup)
+def _execute_retention(sql: str) -> list:
+    rows = _CLIENT.query(sql, warning_prefix="QuestDB retention statement failed")
+    if rows is None:
+        message = "QuestDB retention statement failed"
+        raise QuestDBQueryError(message)
+    return rows
 
 
-def apply_questdb_retention(table: str, rollup: RollupSpec | None, baseline_txn: int | None = None) -> bool:
-    """Verify the rollup, apply the raw TTL, then publish the effective state."""
-    return _CLIENT.apply_retention(table, rollup, baseline_txn)
+_RETENTION = RetentionEngine(_execute_retention, state_table="_crowdsec_reporter_retention")
 
 
-# Downsampling rollup for the report table. Dimensions must be a subset of
-# DEDUP_KEYS (QuestDB rule); `ip_address`, `as_number` and `as_name` are dropped,
-# which is what shrinks the history. `abuse_email`, `error_message` (strings) and
-# `alert_id` (an identity) have no meaningful aggregate and are not carried over.
-ROLLUP = RollupSpec(
-    dimensions=("host", "country", "scenario", "status"),
-    aggregates=(
-        ("reports_count", "count", ""),
-        ("processing_time_avg", "avg", "processing_time"),
-        ("processing_time_max", "max", "processing_time"),
-    ),
-)
+def apply_questdb_retention(table: str) -> bool:
+    """Apply retention after the successful write and report whether it failed."""
+    profile = QUESTDB_DOWNSAMPLING
+    raw_days, interval = QUESTDB_DOWNSAMPLING_PROFILES.get(profile, (0, ""))
+    full_days = QUESTDB_TTL_DAYS or 0
+    rollups = (report_rollup(table, interval),) if profile else ()
+    policy = RetentionPolicy(table, rollups=rollups, raw_days=raw_days, full_days=full_days, view_days=full_days)
+    return _RETENTION.run(policy).status is not RetentionStatus.FAILED
+
+
+def report_rollup(table: str, interval: str) -> Rollup:
+    """Keep the reporting dimensions without one series per alert or IP."""
+    return Rollup(
+        table,
+        interval,
+        dimensions=("host", "country", "scenario", "status"),
+        aggregates=(
+            ("reports_count", "count", ""),
+            ("processing_time_avg", "avg", "processing_time"),
+            ("processing_time_max", "max", "processing_time"),
+        ),
+    )

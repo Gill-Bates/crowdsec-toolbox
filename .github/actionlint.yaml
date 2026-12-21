@@ -1,5 +1,6 @@
 # actionlint 1.7.12 (pinned in the workflow lint job) predates the GitHub-hosted Ubuntu 26.04
-# arm64 image; drop this entry once a pinned release knows the label.
+# images (x64 and arm64); drop these entries once a pinned release knows the labels.
 self-hosted-runner:
   labels:
+    - ubuntu-26.04
     - ubuntu-26.04-arm

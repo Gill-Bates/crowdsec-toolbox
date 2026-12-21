@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/app/database.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 import os
@@ -11,12 +12,12 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+from gillbates_sqlite_toolkit import checkpoint_truncate, connect
+
 from app.logger import (
-    TAGS,
     print_config_info,
     print_database_error,
     print_debug,
-    print_log,
 )
 
 DB_PATH = Path(
@@ -51,18 +52,15 @@ def get_connection() -> sqlite3.Connection:
 
     if not hasattr(_thread_local, "conn"):
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
+        # isolation_level="" keeps the stdlib implicit-transaction behavior the
+        # commit()/rollback() code below relies on; the toolkit default is autocommit.
+        conn = connect(
             DB_PATH,
-            check_same_thread=False,
-            timeout=5.0,
+            busy_timeout_ms=5000,
+            synchronous="NORMAL",
+            isolation_level="",
         )
         try:
-            conn.row_factory = sqlite3.Row
-
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-
             if not _db_initialized:
                 with _init_lock:
                     if not _db_initialized:
@@ -147,32 +145,11 @@ def _initialize_database_schema(conn: sqlite3.Connection) -> None:
             )
         """)
 
-        # Durable spool for metrics points the backend has not accepted yet.
-        #
-        # This is control data, not a second copy of the report: the line holds
-        # only what was already sent to the backend, and a row exists only while
-        # that write is outstanding. Without it a failed write would lose the
-        # points for good, because with a backend enabled the report details are stored
-        # nowhere else (see abuse_alerts above, whose detail columns stay empty
-        # in that mode).
-        #
-        # Replaying the spool is exactly idempotent — the timestamp is part of
-        # the line and of the backend's dedup key set — so a point may be sent
-        # again without tracking which one of a batch failed.
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS metrics_outbox (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                line TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_ip_address ON abuse_alerts(IPAddress)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_created_at ON abuse_alerts(CreatedAt)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_sent_status ON abuse_alerts(Sent)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_status ON abuse_alerts(Status)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_cache_updated ON abuse_contacts_cache(updated_at)")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_outbox_created ON metrics_outbox(created_at)")
 
         cursor.execute("""
             CREATE TRIGGER IF NOT EXISTS update_abuse_alerts_timestamp
@@ -203,6 +180,10 @@ def _initialize_database_schema(conn: sqlite3.Connection) -> None:
                 raise
 
         conn.commit()
+        # The former in-database spool now lives in its own file.
+        from app.outbox import import_legacy_points
+
+        import_legacy_points(conn)
         if schema_exists:
             print_debug(f"Database ready at {DB_PATH}")
         else:
@@ -305,6 +286,24 @@ def batch_check_processed_alerts(alert_keys: list[tuple[int, str]]) -> set[tuple
 
     print_debug(f"Batch check: {len(processed)} of {len(alert_keys)} reports already handled")
     return processed
+
+
+def handled_ips() -> set[str]:
+    """Return every IP with a handled report, compacted ones included.
+
+    Used to treat a whole subnet as reported once any address in it was.
+    """
+    with db_read() as conn:
+        cursor = conn.cursor()
+        status_placeholders = ",".join("?" for _ in HANDLED_STATUSES)
+        cursor.execute(
+            f"SELECT DISTINCT IPAddress FROM abuse_alerts WHERE Status IN ({status_placeholders})",
+            HANDLED_STATUSES,
+        )
+        ips = {row[0] for row in cursor.fetchall()}
+        cursor.execute("SELECT DISTINCT IPAddress FROM abuse_alert_tombstones")
+        ips.update(row[0] for row in cursor.fetchall())
+    return ips
 
 
 def claim_alert_for_send(alert_id: int, ip: str, scenario: str) -> bool:
@@ -549,127 +548,6 @@ def set_run_state(values: dict[str, str]) -> None:
         print_database_error(0, f"Failed to record run state: {e}")
 
 
-def spool_metric_points(lines: list[str]) -> bool:
-    """Append metrics points to the outbox before any backend write is attempted.
-
-    Returns False when the points could not be persisted, which is the only case
-    where a subsequent write failure still loses them.
-    """
-    if not lines:
-        return True
-    try:
-        with db_transaction() as conn:
-            conn.executemany(
-                "INSERT INTO metrics_outbox (line) VALUES (?)",
-                [(line,) for line in lines],
-            )
-        return True
-    except sqlite3.Error as e:
-        print_database_error(0, f"Failed to spool {len(lines)} metrics point(s): {e}")
-        return False
-
-
-def load_metric_points(limit: int) -> list[tuple[int, str]]:
-    """Return up to *limit* spooled points as (id, line), oldest first.
-
-    Raises:
-        sqlite3.Error: The outbox could not be read. An unreadable spool must
-            not look like an empty one to the delivery path.
-    """
-    if limit <= 0:
-        return []
-    try:
-        with db_read() as conn:
-            rows = conn.execute(
-                "SELECT id, line FROM metrics_outbox ORDER BY id LIMIT ?",
-                (limit,),
-            ).fetchall()
-            return [(row[0], row[1]) for row in rows]
-    except sqlite3.Error as e:
-        print_database_error(0, f"Failed to read the metrics outbox: {e}")
-        raise
-
-
-def delete_metric_points(ids: list[int]) -> int:
-    """Remove acknowledged points from the outbox. Returns the rows deleted."""
-    if not ids:
-        return 0
-    deleted = 0
-    try:
-        with db_transaction() as conn:
-            for chunk in _chunks(ids):
-                placeholders = ",".join("?" for _ in chunk)
-                cursor = conn.execute(
-                    f"DELETE FROM metrics_outbox WHERE id IN ({placeholders})",
-                    chunk,
-                )
-                deleted += cursor.rowcount or 0
-    except sqlite3.Error as e:
-        # The points are already in the backend; a failure here only means they
-        # will be sent once more on the next run, which dedup collapses.
-        print_database_error(0, f"Failed to clear {len(ids)} outbox row(s): {e}")
-    return deleted
-
-
-def count_metric_points() -> int:
-    """Return the number of points currently waiting in the outbox."""
-    try:
-        with db_read() as conn:
-            return conn.execute("SELECT COUNT(*) FROM metrics_outbox").fetchone()[0]
-    except sqlite3.Error as e:
-        print_database_error(0, f"Failed to count the metrics outbox: {e}")
-        raise
-
-
-def average_metric_point_bytes() -> int | None:
-    """Return the mean size of a spooled point in bytes, or None when the outbox is empty or unreadable."""
-    try:
-        with db_read() as conn:
-            average = conn.execute("SELECT AVG(LENGTH(CAST(line AS BLOB))) FROM metrics_outbox").fetchone()[0]
-    except sqlite3.Error:
-        return None
-    return int(average) if average else None
-
-
-def prune_metric_outbox(max_rows: int, max_age_days: int) -> int:
-    """Drop the oldest spooled points beyond the configured bounds.
-
-    A prolonged backend outage must not grow the database without limit. Oldest
-    rows go first, as they are the least useful. Either bound is disabled
-    with 0.
-    """
-    dropped = 0
-    try:
-        with db_transaction() as conn:
-            if max_age_days > 0:
-                cursor = conn.execute(
-                    "DELETE FROM metrics_outbox WHERE created_at < datetime('now', ?)",
-                    (f"-{max_age_days} days",),
-                )
-                dropped += cursor.rowcount or 0
-            if max_rows > 0:
-                # Keep the newest max_rows rows; id is monotonic.
-                cursor = conn.execute(
-                    "DELETE FROM metrics_outbox WHERE id NOT IN ("
-                    "  SELECT id FROM metrics_outbox ORDER BY id DESC LIMIT ?"
-                    ")",
-                    (max_rows,),
-                )
-                dropped += cursor.rowcount or 0
-    except sqlite3.Error as e:
-        print_database_error(0, f"Failed to prune the metrics outbox: {e}")
-        return dropped
-    if dropped:
-        print_log(
-            "WARNING",
-            TAGS["WARNING"],
-            f"Dropped {dropped} metrics point(s) from the outbox "
-            f"(limits: {max_rows} rows, {max_age_days} days) — the backend was "
-            f"unreachable for too long",
-        )
-    return dropped
-
-
 def get_run_state() -> dict[str, str]:
     """Return all run_state entries; empty on error."""
     try:
@@ -791,7 +669,7 @@ def cleanup_old_records(days_to_keep: int) -> tuple[int, int]:
             # and sufficient to reclaim WAL space. VACUUM requires exclusive access
             # and can stall concurrent startups.
             with suppress(Exception):
-                get_connection().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                checkpoint_truncate(get_connection())
             print_config_info(cleanup_msg)
         else:
             print_debug(cleanup_msg)

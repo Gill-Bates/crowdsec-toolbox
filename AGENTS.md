@@ -25,7 +25,7 @@ path, and shares no application code with its siblings. Each tool has its own
 | `crowdsec-abuse-reporter/` | CrowdSec LAPI bans → Abusix contact lookup → X-ARF abuse mail, at-most-once (see `crowdsec-abuse-reporter/AGENTS.md`) |
 | `crowdsec-metrics-exporter/` | CrowdSec decisions via the Local API → InfluxDB 2.x or QuestDB time series (see `crowdsec-metrics-exporter/AGENTS.md`) |
 | `docs/` | Central documentation site (Zensical) — see `docs/AGENTS.md` |
-| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`check_private_packages.py` (allowlist and strip check for the `gillbates-*` packages, run by `Dockerfile.wheels` and by `release.yml` on the finished image), `private_requirements.py` (splits a manifest into `gillbates-*` and other requirements and selects a tool's wheels; used by `ci.yml` and both tool Dockerfiles), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
+| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `security.yml` manual rescan of the published images, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`private_wheels.py` (shared script, byte-for-byte copy: ties the wheels to the locks, `seal`, `verify`, `imports`) and `stage_wheels.py` (selects one tool's wheels from the verified artifact), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `tool_list.py` (the one list of tools and their smoke-test imports), `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
 
 ## For AI Agents
 
@@ -35,37 +35,43 @@ path, and shares no application code with its siblings. Each tool has its own
   `crowdsec-metrics-exporter/pyproject.toml` and `docs/pyproject.toml` (the Zensical
   toolchain). Do not add a root `pyproject.toml` or per-tool `requirements.txt`;
   CI rejects both. Code shared between the tools is never imported across tool
-  directories: either it is duplicated on purpose (`banner.py`, `version.py`, the
-  `settings.env` parser and the QuestDB downsampling definitions in `config.py`, kept in sync by
+  directories: either it is duplicated on purpose (`banner.py` and the QuestDB
+  downsampling definitions in `config.py`, kept in sync by
   `.github/scripts/test_shared_code.py`), or it lives in a package of the private
   `Gill-Bates/python-libraries` repository:
 
   | Package | Path in `python-libraries` | Used by |
   |---------|----------------------------|---------|
   | `gillbates-crowdsec-lapi-client` | `packages/crowdsec-lapi-client/` | both tools (`app/crowdsec.py` binds it in each) |
+  | `gillbates-github-release-checker` | `packages/github-release-checker/` | both tools (`app/version.py` reads the project version) |
   | `gillbates-logging` | `packages/logging/` | both tools (`logger.py`, `banner.py` are thin bindings) |
   | `gillbates-influxdb-client` | `packages/influxdb-client/` | metrics exporter (`app/influxdb.py`), abuse reporter (`app/metrics.py`) |
   | `gillbates-questdb-client` | `packages/questdb-client/` | both tools |
   | `gillbates-smtp-client` | `packages/smtp-client/` | abuse reporter |
   | `gillbates-shutdown-handler` | `packages/shutdown-handler/` | both tools (SIGINT/SIGTERM handling in `main.py`) |
+  | `gillbates-sqlite-toolkit` | `packages/sqlite-toolkit/` | abuse reporter (`app/database.py` connection and WAL checkpoint) |
+| `gillbates-tsdb-sqlite` | `packages/tsdb-sqlite/` | abuse reporter (`app/outbox.py` metrics spool) |
   | `gillbates-geoip` | `packages/geoip/` | abuse reporter (`app/geoip.py` is a thin binding) |
   | `gillbates-public-ip` | `packages/public-ip/` | abuse reporter (`get_node_ip()` in `app/crowdsec.py`, `app/autowhitelist.py`) |
 
-  Each package is pinned by git tag in the tool's `[project].dependencies`. For local dev,
-  install it editable from a checkout (`pip install -e /opt/python-libraries/packages/<name>`);
-  the wheels are built from the pinned tag once per pipeline run and architecture (git plus a
-  token: `RELEASE_TOKEN` in the `wheels` job, the BuildKit secret `python_libraries_token` in
-  `.github/docker/Dockerfile.wheels`), so the tag must exist before a run. The python-libraries CI
-  creates `<name>-vX.Y.Z` once per new version.
-- Private packages are built once and shipped as tested: `ci.yml` job `wheels` builds every
-  `gillbates-*` requirement of all tools into wheels per architecture (`Dockerfile.wheels`, native
-  runner, `python:3.14-slim`) and runs `check_private_packages.py --require-stripped wheels` there;
-  the artifact `wheels-<arch>` (flat `gillbates_*.whl`) is what the `check` job installs
-  (`pip install --find-links`, no git or token) and what `release.yml` passes to each image build as
-  the named context `wheels`. The Dockerfiles never build them: the runtime stage installs only its
-  tool's wheels from `/tmp/libs-wheels` (no git, compiler or token), and `release.yml` re-checks the
-  finished image with the `tree` mode. A pinned tag must therefore be a Cython release of
-  `python-libraries`, and two tools must pin a shared package to the same tag. Local builds produce
+  The tool manifests declare the library release tags in `[project].dependencies`. For local
+  development, an editable install from `/opt/python-libraries/packages/<name>` is available.
+  The current CI builder reads the tag from the tool manifest and receives `RELEASE_TOKEN` as
+  the BuildKit secret `python_libraries_token`.
+- Private packages are built once and shipped as tested: `ci.yml` job `wheels` builds the
+  `gillbates-*` packages of all tools from the commits in the tools' `uv.lock` files into one
+  artifact per architecture (`Dockerfile.wheels`, native runner, the digest-pinned `python:3.14-slim`
+  of the runtime images). The artifact holds `wheels/`, the shared checker at `SHARED_CHECKER_COMMIT`
+  in `checker/` and `SHA256SUMS`; `private_wheels.py` (a byte-for-byte copy of the shared script) seals
+  and verifies it with both locks, and locks that disagree on a package fail the build. Consumers
+  (`check` job, `release.yml`) run `verify` first, then `stage_wheels.py` copies one tool's own wheels
+  into a fresh directory: that is the named context `wheels` of its image build and what the tests
+  install. Public dependencies come from `uv export --frozen` (`--require-hashes --only-binary :all:`),
+  the wheels as files, then `pip check`; uv is pinned to 0.14.0 and is not in the images. The runtime
+  stage holds no uv, git, compiler or token and checks its wheels against its own lock; `release.yml`
+  records the image ID after the build and runs the smoke test and the `tree` and `imports` checks on
+  that ID. Use the same library release in both tools when they
+  share a package. Local builds produce
   `./wheels` first (root `setup.conf`).
 - Each tool's runtime group is called `default`, its tooling group `dev`. Each
   manifest also carries that component's `[project].version`, its `[tool.pytest.ini_options]`
@@ -90,7 +96,10 @@ path, and shares no application code with its siblings. Each tool has its own
   deliberately no bare `latest`, since it could only mean one of the two tools.
   A rebuilt tag replaces its `<tool>-<version>` images and its GitHub Release; after a new
   stable release older version tags are deleted from Docker Hub, and objects no tag reaches any
-  more are pruned (`prune_replaced.py`), so `DOCKERHUB_TOKEN` needs Delete permission.
+  more are pruned (`prune_replaced.py`), so `DOCKERHUB_TOKEN` needs Delete permission. The tool list comes from `tool_list.py`: a
+  new `crowdsec-<name>` tool needs `docker/smoke-imports.txt` and `CHANGELOG.md` besides its Dockerfile. Each index
+  digest is attested (`attest` job) before older tags are pruned and the release is created;
+  `security.yml` rescans the `-latest` images on demand.
 
 ### Testing Requirements
 ```bash
@@ -124,3 +133,45 @@ Docker image as build args.
 
 <!-- MANUAL: Any manually added notes below this line are preserved on regeneration -->
 
+## Build and release artifacts
+
+Use the `ci-pipelines` release and Trivy gate rules for pipeline changes. Build each release
+image once per target platform. Smoke-test and scan that image in the local Docker store, verify
+its image ID before pushing, and build the multi-arch index from the platform digests returned by
+the pushes. Attach attestations to the published digest. Use the scanner supplied by a reviewed,
+SHA-pinned Trivy action, or a release CLI verified by checksum or signature. Retain the full
+vulnerability report before filtering the blocking verdict. There is no scheduled scan;
+a manual rescan scans the published platform digests.
+
+Use the `python` compiled-distributions, `docker`, and `ci-pipelines` rules for `gillbates-*`.
+Build the stripped Cython wheels once per run, source revision, target platform and Python ABI.
+Use the locked source commit or an explicitly pinned commit for the build. Release tags name the
+versions. Before export, check the expected names and versions, the wheel content allowlist,
+and native ELF modules without `.symtab`, `.debug_*` or `.zdebug_*` sections. Use the producer
+repository's versioned wheel and installed-tree checker. Where a local copy is still needed,
+generate it from the shared source and check it for drift. Tests and the image build reuse the
+same artifact for their variant and verify the exact file set and SHA-256 hashes.
+Pass wheels as a named build context and scope Git credentials to the wheel builder as a BuildKit
+secret. Keep private implementation sources out of all shipped layers. Check the installed
+packages and native imports in the finished image on each shipped platform. Align the builder
+and runtime base by digest. Use the same locked public runtime dependencies and install them
+from hash-checked wheels in tests and the image.
+
+- **Runner labels:** `runs-on` and matrix runners use concrete OS-version labels, never `-latest`.
+  x64 and arm64 run on the same Ubuntu version (currently `ubuntu-26.04` and `ubuntu-26.04-arm`).
+  Take the newest stable label from the GitHub runner table and re-check it with each pipeline
+  change. Both labels are registered in `.github/actionlint.yaml` (maintainer-approved exception,
+  because the pinned actionlint predates them); remove the entries once it knows them. Changing the
+  version means changing the workflows, the places that mirror the label (the matrices of `ci.yml` and `release.yml` and the runner names in `docs/development/pipelines.md`; both tools share these workflows), the actionlint
+  entries and this bullet together.
+
+**Current implementation**
+
+`ci.yml` exports one `wheels-<arch>` artifact for both tools. Tests install `wheels-amd64`.
+`release.yml` verifies the artifact, stages each tool's wheels, records the image ID after the
+build and runs the smoke test, `tree`, `imports` and Trivy on that ID. `release_tags.py push-image`
+refuses a tag that no longer names the scanned ID and records the one digest `docker push` reports;
+the per-tool index is built from those digests, never from tags. Trivy is the default scanner of the
+SHA-pinned action (v0.70.0) or the CLI of `install_trivy.py` (concrete release, verified SHA-256), writes
+the complete report (`TRIVY_IGNOREFILE: /dev/null`, no severity or fix-state filter) and
+`trivy_report.py` derives the verdict.

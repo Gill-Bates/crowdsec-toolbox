@@ -20,13 +20,14 @@ With metrics enabled, `metrics` exports the finalized report outcome.
 | `abusix.py` | Abuse-contact lookup via the Abusix DNS contact DB, backed by the SQLite contact cache |
 | `abuse.py` | Thin adapter over the external `gillbates-smtp-client` package (connection, TLS/AUTH, retry and error classification, recipient validation, MIME skeleton): binds it to the SMTP settings and log helpers and adds the XARF parts (multipart/report with feedback-report and `xarf.json` per the XARF e-mail transport guide) |
 | `reportbody.py` | Human-readable mail body (wrapped to 76 columns) and X-ARF v4.2.0 JSON (category/type mapping, evidence items), incl. secret redaction of context |
-| `database.py` | SQLite schema, the claim/finalize idempotency protocol, permanent `abuse_alert_tombstones`, contact cache, reaper, retention, metrics outbox |
-| `metrics.py` | Optional InfluxDB or QuestDB export of report outcomes; the InfluxDB write and the line-protocol escaping come from `gillbates-influxdb-client` (`send_to_influxdb()` with the package's default retry policy, a backslash line protocol cannot store becomes `/`), the QuestDB `/write` (`send_to_questdb()`, three retries) goes through `gillbates-questdb-client`; gates every QuestDB write on a version check (10 or newer, `ensure_questdb_version()`) and verified dedup (`ensure_questdb_table()`, `DEDUP_KEYS`) and applies retention after it (`apply_questdb_retention()`, optional `QUESTDB_DOWNSAMPLING` rollup `ROLLUP`, implemented by the external `gillbates-questdb-client` package); `flush_points()` is the durable path via the SQLite outbox |
+| `database.py` | SQLite schema, `gillbates-sqlite-toolkit` connection (strict private-file policy, WAL, `synchronous=NORMAL`), the claim/finalize idempotency protocol, permanent `abuse_alert_tombstones`, contact cache, reaper, retention; imports the former in-database `metrics_outbox` rows once into the new spool (`outbox.import_legacy_points()`) |
+| `outbox.py` | Durable spool for metrics points not yet accepted by the backend: binds the record queue of `gillbates-tsdb-sqlite` to `metrics-outbox.db` next to the main database (`spool_metric_points()`, `load_metric_points()`, `ack_metric_points()`, `prune_metric_outbox()`, `close_outbox()` registered at exit); raises `OutboxError` when the spool is unreadable |
+| `metrics.py` | Optional InfluxDB or QuestDB export of report outcomes; the InfluxDB write and the line-protocol escaping come from `gillbates-influxdb-client` (`send_to_influxdb()` with the package's default retry policy, a backslash line protocol cannot store becomes `/`), the QuestDB `/write` (`send_to_questdb()`, three retries) goes through `gillbates-questdb-client`; gates every QuestDB write on a version check (10 or newer, `ensure_questdb_version()`) and verified dedup (`ensure_questdb_table()`, `DEDUP_KEYS`) and applies retention after it (`apply_questdb_retention()`, optional `QUESTDB_DOWNSAMPLING` rollup `ROLLUP`, implemented by the external `gillbates-questdb-client` package); `flush_points()` is the durable path via the outbox of `outbox.py` |
 | `geoip.py` | Thin adapter over the external `gillbates-geoip` package (download, verification, readers, LRU lookups): binds it to `GEOIP_DIR`, the app's log helpers and resolver, and keeps `lookup`, `lookup_asn_providers`, `ensure_geoip_databases`, `GeoInfo`, `GeoIPUnavailableError` |
 | `autowhitelist.py` | `AUTOWHITELIST`: detects the own public IPs with `gillbates-public-ip`, resolves their ASN through `geoip.lookup` and exposes it via `auto_whitelisted_asns()`; `main._effective_whitelisted_asn()` unions it with `WHITELISTED_ASN`. First detection in `detect_own_asns()`, re-check after the derived interval (`autowhitelist_interval()`) on access; a failure keeps the last entry and never aborts |
 | `dns_utils.py` | Resolver selection and bounded hostname resolution shared by geoip/abusix |
 | `adaptive.py` | Pure derivation of the former tuning settings from observed facts, each clamped to safety bounds: LAPI timeout and detail cap (`lapi_timeout()`, `detail_limit()`), `MailPacer` (send latency, server pushback, run budget), pending-reap age, retention fallback, backend endpoint from a URL (`parse_endpoint()`); must not import `config` |
-| `config.py` | Loads `settings.env`, validates and coerces every env var, fails clean at startup |
+| `config.py` | Reads and validates process environment settings at import |
 | `logger.py` | Binds the external `gillbates-logging` package to the `crowdsec_abuse` source: tagged console output (`print_*`) plus `setup_logging()` for stdlib `logger.*` records |
 | `heartbeat.py` | `python -m app.heartbeat` — LAPI liveness probe that refreshes `/data/api_heartbeat` |
 | `banner.py` | ASCII startup banner, followed by the release notice from `gillbates_logging` |
@@ -38,7 +39,7 @@ None.
 ## For AI Agents
 
 ### Working In This Directory
-- `config.py` is import-time: it loads `settings.env` and calls `_fail_clean()`
+- `config.py` is import-time: it reads the process environment and calls `_fail_clean()`
   (SystemExit 1) on invalid configuration. Importing any module that pulls in
   `config` therefore needs a valid environment — tests patch module attributes
   rather than re-importing.
@@ -61,7 +62,7 @@ None.
   decision precedes the write and needs an atomic compare-and-set. Every key
   except the designated `timestamp` must be a tag column of
   `format_report_line()`; QuestDB rejects a field key used for deduplication.
-- That idempotency is also what the `metrics_outbox` table relies on.
+- That idempotency is also what the metrics outbox (`outbox.py`, file `metrics-outbox.db`) relies on.
   `metrics.flush_points()` attempts to spool points before network access and
   deletes spooled rows only after the backend acknowledges their batch. If the
   spool write fails, it tries one direct write; if that fails too, the points
@@ -109,8 +110,8 @@ cd crowdsec-abuse-reporter && python -m pytest
 `test_hardening.py` covers most app modules. `metrics.py` is covered in
 `test_metrics.py`, `main.py` mainly in `test_main.py`, and `banner.py` in
 `test_banner.py` (which also covers the release notice wiring); `version.py` has no dedicated test. `config.py` is covered by
-`ConfigEnvLoaderTest` and `normalize_asn`; `geoip.py` is only the adapter, checked by one
-test in `DnsUtilsHardeningTest`, while download, verification and lookup are covered by the
+the surrounding configuration tests, including `normalize_asn`; `geoip.py` is only the adapter, checked by one
+test in `ReviewFindingsTest`, while download, verification and lookup are covered by the
 `gillbates-geoip` package suite. A behavioural change to the claim/finalize protocol,
 the reaper, or report rendering needs a matching test
 there.
@@ -135,12 +136,11 @@ there.
 ### External
 - `gillbates-crowdsec-lapi-client` (`crowdsec.py`; brings `httpx2`), `gillbates-influxdb-client` and `gillbates-questdb-client` (`metrics.py`), `dns.resolver` (`abusix.py`, `dns_utils.py`),
   `gillbates-geoip` (`geoip.py`),
-  stdlib `sqlite3` / `fcntl` (`smtplib` / `email` live in `gillbates-smtp-client`). `config.py` loads
-  `settings.env` with its own stdlib parser (no third-party dependency).
+  stdlib `sqlite3` / `fcntl` (`smtplib` / `email` live in `gillbates-smtp-client`).
 
 <!-- MANUAL: Any manually added notes below this line are preserved on regeneration -->
 
 - **Log layout.** `logger.py` renders `<UTC time> | LEVEL | <source> | message` on a single line (see `docs/reference/log-format.md`); WARNING and above go to stderr, colour only on a TTY with `NO_COLOR` unset. Do not add emoji or multi-line output.
 
 ### Code shared with the exporter
-`banner.py` (`print_banner`), `version.py`, the `settings.env` parser and the QuestDB downsampling constants in `config.py` are deliberate copies of the sibling tool's code, never imports. The QuestDB client (`/exec` retries, dedup gate, version check, TTL, rollup retention) is no longer copied: it comes from the external `gillbates-questdb-client` package and `app/questdb.py` / `app/metrics.py` only bind it to the tool's settings and log helpers. Change one copy only together with the other: `.github/scripts/test_shared_code.py` compares them by AST and fails on drift.
+`banner.py` (`print_banner`) and the QuestDB downsampling constants in `config.py` are deliberate copies of the sibling tool's code, never imports. The QuestDB client (`/exec` retries, dedup gate, version check, TTL, rollup retention) is no longer copied: it comes from the external `gillbates-questdb-client` package and `app/metrics.py` only binds it to the tool's settings and log helpers. Change one copy only together with the other: `.github/scripts/test_shared_code.py` compares them by AST and fails on drift.

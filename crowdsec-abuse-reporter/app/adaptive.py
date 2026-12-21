@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/app/adaptive.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """Runtime derivation of the values that used to be operator settings.
@@ -56,7 +57,7 @@ def run_interval_seconds(environ: Mapping[str, str]) -> int:
     """
     for name, factor in (("RUN_EVERY_HOUR", 3600), ("RUN_INTERVAL", 1)):
         raw = environ.get(name, "").strip()
-        if raw.isdigit() and int(raw) > 0:
+        if raw.isascii() and raw.isdecimal() and int(raw) > 0:
             return int(raw) * factor
     return DEFAULT_RUN_INTERVAL_SECONDS
 
@@ -155,19 +156,24 @@ def parse_endpoint(
     """Derive host, port and scheme from `[scheme://]host[:port][/path]`.
 
     The URL wins. Where it leaves a part open, a still-set legacy `*_PORT` / `*_USE_HTTPS` value
-    fills it, and only then the scheme default applies. A path is ignored.
+    fills it, and only then the scheme default applies. A path is ignored; credentials, a query or a
+    fragment are rejected.
 
     Raises:
         ValueError: The URL has an unsupported scheme, no host, or an invalid port.
     """
     text = raw.strip()
     parsed = urlsplit(text if _SCHEME_RE.match(text) else f"//{text}")
+    if "@" in parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError("credentials, query and fragment are not allowed")
     scheme = parsed.scheme.lower()
     if scheme not in {"", "http", "https"}:
         raise ValueError(f"unsupported scheme {scheme!r}, expected http or https")
     host = parsed.hostname or ""
     if not host:
         raise ValueError("no host")
+    if any(ch.isspace() or not ch.isprintable() for ch in host):
+        raise ValueError("host contains whitespace or control characters")
     https = scheme == "https" if scheme else (default_https if legacy_https is None else legacy_https)
     try:
         port = parsed.port

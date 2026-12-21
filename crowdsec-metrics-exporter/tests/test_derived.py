@@ -2,12 +2,19 @@
 #
 # crowdsec-metrics-exporter/tests/test_derived.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 # Invariants of the values that replace former settings: bounds and the direction they adapt in.
 import httpx2
 import pytest
-from gillbates_crowdsec_lapi_client import LapiClient, LapiCredentials
+from gillbates_crowdsec_lapi_client import (
+    CrowdSecFetchError,
+    CrowdSecIncompleteFetchError,
+    EnrichedAlerts,
+    LapiClient,
+    LapiCredentials,
+)
 
 from app import crowdsec, derived
 
@@ -21,6 +28,8 @@ def test_timeout_ladder_grows_and_ends_at_the_schedule_cap(interval):
     assert ladder[-1] == derived.timeout_cap_seconds(interval)
     assert 30 <= ladder[-1] <= 300
     assert ladder[0] <= ladder[-1]
+    # Doubling keeps the worst case of one operation near twice the cap, as the docstrings state.
+    assert sum(ladder) <= 2 * ladder[-1] + ladder[0]
 
 
 @pytest.mark.parametrize("interval", INTERVALS)
@@ -120,3 +129,29 @@ def test_a_failure_other_than_a_timeout_is_not_retried(monkeypatch):
     with pytest.raises(crowdsec.CrowdSecFetchError):
         crowdsec.get_crowdsec_decisions()
     assert seen == [10.0]
+
+
+def test_problems_of_a_timed_out_attempt_do_not_survive_the_retry(monkeypatch):
+    class Attempt:
+        def __init__(self, timeout):
+            self.timeout = timeout
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def fetch_alerts(self, _params, **_kwargs):
+            if self.timeout < 20:
+                raise CrowdSecIncompleteFetchError("ceiling reached", [{"id": 1}])
+            return [{"id": 1}]
+
+        def fetch_alert_details(self, alerts):
+            if self.timeout < 20:
+                raise CrowdSecFetchError("login failed") from httpx2.ReadTimeout("slow")
+            return EnrichedAlerts(alerts=alerts, fetched=0, failed=0, skipped=0)
+
+    monkeypatch.setattr(crowdsec, "_build_lapi_client", Attempt)
+    monkeypatch.setattr(crowdsec, "CROWDSEC_LAPI_TIMEOUTS", (10.0, 20.0))
+    assert crowdsec.get_crowdsec_alerts("1h") == [{"id": 1}]

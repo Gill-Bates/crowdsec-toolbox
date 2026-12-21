@@ -2,6 +2,7 @@
 #
 # crowdsec-metrics-exporter/tests/test_line_protocol.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 # InfluxDB line protocol escaping, the dedup-key-is-a-tag invariant, record-id and coordinate robustness,
@@ -64,6 +65,17 @@ def test_non_integer_events_count_is_dropped_not_written_raw(events_count):
 @pytest.mark.parametrize("start_at", [None, "", "not a date"])
 def test_alert_without_parseable_start_is_skipped(start_at):
     assert format_influxdb_line_protocol({**ALERT, "start_at": start_at}, "h") is None
+
+
+@pytest.mark.parametrize("alert_id", [None, "x", [1]])
+def test_alert_with_an_unusable_alert_id_is_skipped_not_raised(alert_id):
+    assert format_influxdb_line_protocol({**ALERT, "alert_id": alert_id}, "h") is None
+
+
+@pytest.mark.parametrize("field", ["ip_address", "as_name", "message"])
+@pytest.mark.parametrize("value", [123, ["x"], {"k": "v"}])
+def test_non_text_fields_do_not_abort_the_export(field, value):
+    assert format_influxdb_line_protocol({**ALERT, "alert_id": 1, field: value}, "h") is not None
 
 
 @pytest.fixture
@@ -434,6 +446,13 @@ def test_insecure_transport_stays_a_warning_not_a_config_error(monkeypatch, use_
 @pytest.mark.parametrize("value", ["a\\", "a\\ b", "a\\,b"])
 def test_backslash_before_a_separator_skips_the_alert_instead_of_poisoning_the_batch(value):
     assert format_influxdb_line_protocol({**ALERT, "scenario": value}, "h") is None
+
+
+def test_main_names_invalid_data_as_a_reason_for_skipped_alerts(run_main, capsys):
+    code, sent = run_main([GOOD, {**GOOD, "id": 2, "scenario": "bad\\"}])
+    assert code == 1
+    assert len(sent) == 1
+    assert "1 alert(s) skipped for invalid data or lack of a usable timestamp" in capsys.readouterr().err
 
 
 def test_backslash_before_a_separator_skips_the_event_and_counts_it():

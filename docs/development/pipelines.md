@@ -5,7 +5,7 @@ Three GitHub Actions workflows live in `.github/workflows/`.
 | Workflow | File | Trigger | Purpose |
 |---|---|---|---|
 | CI | `ci.yml` | push to any branch, PR to `main`, manual, called by `release.yml` | The gate: lint, tests, Dockerfiles, manifest invariants, workflow lint, source secret scan |
-| Deploy Documentation | `docs-build.yml` | docs changes, manual, weekly, after a successful release | Builds this site `--strict`, scans its dependencies, deploys to GitHub Pages |
+| Deploy Documentation | `docs-build.yml` | docs changes, manual, after a successful release | Builds this site `--strict`, scans its dependencies, deploys to GitHub Pages |
 | Release | `release.yml` | `v*` tag, manual | Runs the CI gate, builds both images multi-arch, publishes them to Docker Hub, creates the GitHub Release |
 
 Every job starts with `.github/scripts/ci_job_setup.py`, which prints the agent
@@ -21,27 +21,27 @@ run for the same ref; the release gate on a tag ref is never cancelled.
 
 ### `discover` — the tool list
 
-Finds the tools in the file system: every top-level directory with its own
-`pyproject.toml`, except `docs/` (the Zensical toolchain). The result is a JSON list
-(`["crowdsec-abuse-reporter", "crowdsec-metrics-exporter"]`) that the `manifest`,
-`container` and `check` jobs read, so a new tool joins the gate without a workflow
-edit. The detection does not depend on a pytest configuration. The job fails when
-the list is empty or when a tool lacks `docker/Dockerfile` or `docker/entrypoint.sh`.
-
-!!! note "Not derived from this list"
-    `release.yml` (build matrix, version check, smoke-test imports, changelogs) and the
-    root `setup.conf` still name the tools themselves.
+`.github/scripts/tool_list.py` is the one list of tools, used by `ci.yml` and `release.yml`
+(and by `release_tags.py` through its `TOOLS`). A tool is a top-level `crowdsec-<name>`
+directory with its own `pyproject.toml`, except `docs/` (the Zensical toolchain). Each tool
+must carry `docker/Dockerfile`, `docker/entrypoint.sh`, `docker/smoke-imports.txt` (the
+modules the release smoke test imports, comma-separated) and `CHANGELOG.md`; the job fails
+when the list is empty, a name breaks the pattern or a file is missing. A new tool then joins
+the gate, the build matrix, the release notes and the attestation without a workflow edit.
+The result is a JSON list (`["crowdsec-abuse-reporter", "crowdsec-metrics-exporter"]`) that
+the `manifest`, `container` and `check` jobs read.
 
 ### `wheels` — the one build of the private packages
-Builds every `gillbates-*` requirement of all tools from the pinned tags of the private
-`python-libraries` repository, once per architecture (`amd64` on `ubuntu-latest`, `arm64` on
+Builds every `gillbates-*` package of all tools from the commits that the tools' `uv.lock` files record
+for the pinned tags in the private `python-libraries` repository, once per architecture (`amd64` on `ubuntu-26.04`, `arm64` on
 `ubuntu-26.04-arm`, native runners). `.github/docker/Dockerfile.wheels` runs in `python:3.14-slim`,
 the base image of the runtime images, because a wheel built on a CI runner (Ubuntu libc, `linux_x86_64`)
 is not valid for the Debian image and arm64 needs its own. The token is the BuildKit secret
-`python_libraries_token` (from `RELEASE_TOKEN`). In the same step the build runs
-`check_private_packages.py --require-stripped wheels` and exports nothing else than the checked
-wheels. They are uploaded as the artifact `wheels-<arch>` (flat `gillbates_*.whl`, one day). Two tools
-that pin the same package to different tags fail the job.
+`python_libraries_token` (from `RELEASE_TOKEN`). In the same step the shared checker (fetched at the commit `SHARED_CHECKER_COMMIT` of the Dockerfile)
+checks the wheels against the locked set, and `private_wheels.py` seals and verifies the artifact. It holds
+`wheels/`, `checker/` and `SHA256SUMS` and is uploaded as `wheels-<arch>` (one day). Two tools whose locks
+disagree on a package fail the job. Consumers verify the artifact on the runner, then `stage_wheels.py`
+copies one tool's own wheels into a fresh directory.
 ### `check` — Ruff + pytest
 
 Two parallel legs. Both install the `default` and `dev` groups of every discovered tool (plus the `gillbates-*` packages of the tools' `[project].dependencies`, installed from the artifact `wheels-amd64`) so ruff
@@ -78,8 +78,8 @@ carries its reason.
 
 ### `source-scan` — committed secrets
 
-Trivy scans the source tree for secrets; `.github/scripts/trivy_report.py` fails the
-job on findings and verifies that the secret scanner was enabled and received a
+Trivy (CLI 0.70.0, installed by `install_trivy.py` against a pinned SHA-256) scans the source tree for secrets; `.github/scripts/trivy_report.py` fails the
+job on HIGH/CRITICAL secrets without an unexpired `.trivyignore` entry and verifies that the secret scanner was enabled and received a
 non-empty input tree. Trivy's clean JSON report has no per-file scan count, so this
 is activation/input evidence rather than proof of every scanned file. Dockerfile
 misconfiguration is not scanned because the abuse reporter's image starts as root on
@@ -110,11 +110,6 @@ and checks that `[project].version` is release-shaped
 | Pull request touching the same paths | Build and scan only, no deploy |
 | `workflow_dispatch` | Build, scan; deploy from `main`, or from another branch with the `deploy` input |
 | Successful `Release` run for a `v*` tag | Rebuild, scan, deploy, so the site follows what was published |
-| Weekly schedule (Mondays) | Re-scan the docs dependencies for new CVEs; a failed run opens or updates one tracking issue (`report-failure`) |
-
-!!! note "Why the weekly schedule"
-    A new CVE in the docs toolchain would otherwise only surface when something in
-    the repository happens to change.
 
 ### Jobs
 
@@ -132,7 +127,7 @@ throttling third party, and a 503 says nothing about the documentation),
 (absent on the very first deploy).
 
 **`security-scan`** scans the environment the `build` job froze (uploaded as an
-artifact) with Trivy at `CRITICAL,HIGH`, and `trivy_report.py` proves the report
+artifact) with the default scanner of the SHA-pinned Trivy action (complete report), and `trivy_report.py` applies the verdict and proves the report
 named that file with packages.
 
 !!! note "Why the frozen list rather than the manifest"
@@ -216,7 +211,7 @@ tagged commit before the build; nothing is built or published unless it succeede
 | `meta` | first | Tag, version and `main` checks above |
 | `gate` | after `meta`, before the build | `ci.yml` on the tagged commit |
 | `registry-snapshot` | after `meta` | Records every digest the existing tags reach (`prune_replaced.py snapshot`); a failure only disables pruning |
-| `build` | after the snapshot and a successful gate; tool × architecture, 4 legs | Downloads `wheels-<arch>` of the gate, builds the image from them (named build context `wheels`), smoke-tests, checks the private packages and scans one image, declares its fragment tag `<tool>-<version>-<arch>`, then pushes it and records the push digest |
+| `build` | after the snapshot and a successful gate; tool × architecture, 4 legs | Downloads `wheels-<arch>` of the gate, builds the image from them (named build context `wheels`), smoke-tests, checks the private packages and scans one image, declares its fragment tag `<tool>-<version>-<arch>`, then pushes the scanned image ID and records the one digest the push reports |
 | `create-manifest` | when `build` and `gate` succeeded | Checks both tools' indexes with an `imagetools` dry run, writes `<tool>-<version>` for both from the build digests, reads them back, then moves both `<tool>-latest` tags when the release is stable and newest |
 | `cleanup-arch-tags` | always | Deletes exactly the declared fragment tags; 404 is fine, any other answer fails the job and blocks the release |
 | `cleanup-dockerhub-tags` | when both `-latest` tags moved | Deletes older releases (see below) |
@@ -227,9 +222,8 @@ tagged commit before the build; nothing is built or published unless it succeede
 install apt packages and fetch two GeoLite2 databases, all of which emulate
 poorly. Each image is smoke-tested before it can become part of a manifest: the
 runtime imports must resolve inside the image and the entrypoint must be present
-and executable. The Dockerfile runs `pip check` before it removes pip. A further step pipes
-`.github/scripts/check_private_packages.py` into the image and runs it in `tree`
-mode with `--require-stripped` over `site-packages`: every `gillbates-*` package
+and executable. The Dockerfile runs `pip check` before it removes pip. A further step runs the verified checker of the artifact against the
+recorded image ID in `tree` mode over `site-packages` (read-only mounts, no network, the tool's own expected set): every `gillbates-*` package
 must consist of compiled, stripped modules, the re-export `__init__.py` stubs,
 `py.typed` and its license files, and must come from the local wheel in
 `/tmp/libs-wheels`. A package that ships sources fails the job before the Trivy
@@ -238,19 +232,36 @@ scan and the push.
 !!! note "What is tested is what ships"
     The `gillbates-*` wheels are built once per run: in the `wheels` job of the gate that
     `release.yml` calls on the tagged commit. The `check` legs install the `amd64` set, and each
-    `build` leg downloads the `wheels-<arch>` artifact of the same run and passes it to the
-    image build as the named context `wheels`. No release step builds or fetches them again, so a
+    `build` leg downloads the `wheels-<arch>` artifact of the same run, verifies it and passes the staged wheels of its
+    tool to the image build as the named context `wheels`. No release step builds or fetches them again, so a
     re-run of the workflow builds a new set, tests it and ships that one. The `check` legs run on the
     runner OS while the image is Debian: the import check in the install step fails the leg when a
     wheel cannot load there.
 
 !!! note "The image scan blocks the release"
-    Each image is scanned with Trivy at `CRITICAL,HIGH` (fixed CVEs only) before
-    it is pushed, so a vulnerable image never reaches Docker Hub. A finding fails
-    the job; rebuilding on a fresh base image usually clears it, and an accepted
-    exception goes into `.trivyignore` with a reason. `trivy_report.py` also fails
+    Each recorded image ID is scanned with the default scanner of the SHA-pinned Trivy action
+    (complete report, `TRIVY_IGNOREFILE: /dev/null`) before it is pushed. `trivy_report.py` blocks on
+    fixable CRITICAL/HIGH findings and only counts unfixed ones; rebuilding on a fresh base image
+    usually clears a block, and an accepted exception goes into `.trivyignore` with a reason and an
+    `exp:` date (applied and counted by the verdict). The push step refuses a tag that no longer names
+    the scanned ID. `trivy_report.py` also fails
     the job when a report is unreadable or covers no OS and Python packages. The
     JSON report is uploaded as an artifact, also after a failed scan.
+
+### Attestation and the manual rescan
+
+After `create-manifest`, job `attest` (matrix over the tools) logs in to Docker Hub and attests
+the index digest this run created with `actions/attest` (`push-to-registry`, no storage
+record); only that job has the `id-token` and `attestations` scopes. Pruning older release tags
+and the GitHub Release wait for every attestation. The tag cleanup only deletes
+`<tool>-<version>[-<arch>]` tags and legacy candidates, and `prune_replaced.py` only digests
+that were reachable before the run, so the `sha256-<digest>` objects of the attestations stay.
+
+`security.yml` runs on demand only. It resolves each tool's `<tool>-latest` to its
+index and platform digests (`release_tags.py resolve-published`), scans every platform by
+digest with the pinned trivy-action (`TRIVY_IGNOREFILE: /dev/null`), uploads the complete
+report and takes the verdict from `trivy_report.py`. A tool without a complete published
+image fails the run; a failed run opens or updates one tracking issue.
 
 ### Existing images are replaced
 

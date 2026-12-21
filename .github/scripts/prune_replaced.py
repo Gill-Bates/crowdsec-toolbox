@@ -124,6 +124,9 @@ def prune(registry: Registry, before: list[str]) -> tuple[list[str], list[str]]:
     if invalid:
         raise PruneError(f"invalid digest(s) in the snapshot: {', '.join(invalid)}")
     current = set(reachable(registry))
+    if before and not current:
+        # A release run always leaves tags behind, so an empty list means a registry error.
+        raise PruneError("no tag is reachable although the snapshot is not empty; nothing was deleted")
     deleted: list[str] = []
     kept: list[str] = []
     for digest in before:
@@ -138,13 +141,13 @@ def prune(registry: Registry, before: list[str]) -> tuple[list[str], list[str]]:
     return deleted, kept
 
 
-def login(image: str) -> Registry:
+def login(image: str, *, delete: bool = False) -> Registry:
     username = os.environ.get("DOCKERHUB_USERNAME", "")
     password = os.environ.get("DOCKERHUB_TOKEN", "")
     if not image or not username or not password:
         raise PruneError("IMAGE_NAME, DOCKERHUB_USERNAME and DOCKERHUB_TOKEN are required")
     basic = base64.b64encode(f"{username}:{password}".encode()).decode()
-    scope = urllib.parse.quote(f"repository:{image}:pull,delete")
+    scope = urllib.parse.quote(f"repository:{image}:{'pull,delete' if delete else 'pull'}")
     connection = http.client.HTTPSConnection(AUTH_HOST, timeout=TIMEOUT_SECONDS)
     try:
         connection.request(
@@ -174,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     command, path = args
     try:
-        registry = login(os.environ.get("IMAGE_NAME", ""))
+        registry = login(os.environ.get("IMAGE_NAME", ""), delete=command == "prune")
         if command == "snapshot":
             digests = reachable(registry)
             Path(path).write_text(json.dumps(digests), encoding="utf-8")

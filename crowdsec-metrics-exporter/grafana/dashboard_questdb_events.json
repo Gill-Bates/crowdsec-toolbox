@@ -341,8 +341,8 @@
         "spec": {
           "name": "host",
           "current": {
-            "text": "",
-            "value": ""
+            "text": "$__all",
+            "value": "$__all"
           },
           "label": "Host",
           "hide": "dontHide",
@@ -376,8 +376,8 @@
         "spec": {
           "name": "scenario",
           "current": {
-            "text": "",
-            "value": ""
+            "text": "$__all",
+            "value": "$__all"
           },
           "label": "Scenario",
           "hide": "dontHide",

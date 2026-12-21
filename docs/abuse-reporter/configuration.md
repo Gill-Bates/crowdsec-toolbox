@@ -1,16 +1,7 @@
 # Abuse Reporter Configuration
 
-Configuration comes from environment variables, optionally backed by a
-`settings.env` file. Copy `docker/settings.env.example` and fill it in.
-
-!!! note "Precedence: environment wins"
-    The file is loaded with `override=False`, so an existing environment variable
-    beats the file. This is the opposite of the metrics exporter, whose loader
-    uses `override=True`.
-
-    `SETTINGS_PATH` selects a different file than the default
-    `<project root>/settings.env` — for example a gitignored `settings-*.env`
-    site profile.
+The reporter reads configuration from its environment. For Docker Compose, copy
+`docker/settings.env.example` and fill in the values.
 
 !!! note "Some variables are missing from `settings.env.example`"
     The template does not list every variable: `CROWDSEC_LAPI_CREDENTIALS_PATH` is

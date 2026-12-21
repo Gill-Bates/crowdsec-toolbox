@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/app/main.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
@@ -58,9 +59,9 @@ from app.database import (
     claim_alert_for_send,
     cleanup_old_records,
     close_connection,
-    count_metric_points,
     finalize_alert,
     get_alert_stats,
+    handled_ips,
     init_db,
     reap_stale_pending,
     run_db_maintenance,
@@ -97,7 +98,8 @@ from app.metrics import (
     outbox_limits,
     write_points,
 )
-from app.reportbody import build_mail_body, build_xarf_report
+from app.outbox import OutboxError, close_outbox, count_metric_points, spool_metric_points
+from app.reportbody import build_mail_body, build_xarf_report, single_host_ip
 
 # A claimed row older than one send can possibly last belongs to a dead run.
 PENDING_REAP_MINUTES = pending_reap_minutes(
@@ -156,6 +158,7 @@ class ProcessingStats:
     whitelisted_asns: int = 0
     already_processed: int = 0
     metrics_errors: int = 0
+    unexpected_errors: int = 0
     total_processing_time: float = 0.0
     start_time: float = 0.0
 
@@ -168,7 +171,7 @@ class ProcessingStats:
         return self.mails_sent + self.no_contact + self.dns_errors + self.send_errors
 
     def total_errors(self) -> int:
-        return self.dns_errors + self.send_errors + self.database_errors + self.metrics_errors
+        return self.dns_errors + self.send_errors + self.database_errors + self.metrics_errors + self.unexpected_errors
 
     def average_processing_time(self) -> float:
         total = self.handled_alerts()
@@ -250,16 +253,10 @@ def get_alert_ip(alert: dict) -> str:
     top_value = alert.get("value")
     top_scope = str(alert.get("scope", "")).lower()
     if top_value and top_scope in ("ip", "range", ""):
-        candidate = str(top_value).strip()
-        if "/" not in candidate:
-            return candidate
-        try:
-            network = ipaddress.ip_network(candidate, strict=False)
-        except ValueError:
-            network = None
-        # A /32 or /128 still denotes exactly one address and stays reportable.
-        if network is not None and network.num_addresses == 1:
-            return str(network.network_address)
+        # A range is never reduced to its network address; a /32 or /128 still names one host.
+        host = single_host_ip(top_value)
+        if host:
+            return host
 
     context = alert.get("context", {})
     if isinstance(context, dict):
@@ -467,6 +464,31 @@ def is_valid_public_ip(ip: str, alert_id: int = 0) -> bool:
         return False
 
 
+def _subnet_key(ip: str) -> str | None:
+    """Return the dedup subnet of an IP as its network address, or None when it is not deduplicated."""
+    prefix_length = get_subnet_prefix_length(ip)
+    if prefix_length == 0:
+        return None
+    try:
+        network = ipaddress.ip_network(f"{ip}/{prefix_length}", strict=False)
+    except ValueError, TypeError:
+        return None
+    return f"{network.version}:{network.network_address}"
+
+
+def add_handled_subnets(
+    alert_keys: list[tuple[int, str]], processed: set[tuple[int, str]], handled: set[str]
+) -> set[tuple[int, str]]:
+    """Extend the processed pairs by every pair whose subnet already has a handled report.
+
+    A subnet is reported once; it is not reported again for another address in it.
+    """
+    handled_subnets = {key for ip in handled if (key := _subnet_key(ip))}
+    if not handled_subnets:
+        return processed
+    return processed | {(alert_id, ip) for alert_id, ip in alert_keys if _subnet_key(ip) in handled_subnets}
+
+
 def deduplicate_and_filter_alerts(
     decisions: list[dict], processed_alert_ids: set[tuple[int, str]]
 ) -> tuple[list[dict], int, int, int]:
@@ -580,15 +602,18 @@ def send_abuse_report(alert: dict, recipient: str, hostname: str) -> tuple[bool,
     ip = sanitize_header_value(alert_ip)
     scenario = sanitize_header_value(get_alert_scenario(alert))
 
-    # Build + send in one try-block so an unexpected shape in alert data
-    # (e.g. non-dict source/context) is caught here rather than after the
-    # DB claim, which would leave the row permanently in 'pending'.
+    # An unexpected alert shape is caught here, not after the DB claim, which
+    # would leave the row permanently in 'pending'. Nothing was sent yet.
     try:
         body = build_mail_body(alert, hostname, alert_ip)
         xarf_attachment = build_xarf_report(alert, hostname, alert_ip)
         xarf_type = sanitize_header_value(json.loads(xarf_attachment).get("type"))
         # Subject layout from the XARF e-mail transport guide, plus the scenario for humans.
         subject = f"XARF Abuse Report - {xarf_type} from {ip} ({scenario})"
+    except Exception as e:
+        return False, f"Failed to build report: {e}"
+    # SMTP traffic may have happened, so an escaped error leaves the outcome unknown: never retry it.
+    try:
         return send_abuse_mail(
             recipient=recipient,
             subject=subject,
@@ -597,7 +622,7 @@ def send_abuse_report(alert: dict, recipient: str, hostname: str) -> tuple[bool,
             xarf_attachment=xarf_attachment,
         )
     except Exception as e:
-        return False, f"Failed to build or send report: {e}"
+        return False, UncertainSendError(f"Unexpected error while sending, outcome unknown, not retried: {e}")
 
 
 def handle_processing_error(alert: dict, error_type: str, error_details: str, processing_time: float) -> ProcessResult:
@@ -927,6 +952,8 @@ def print_detailed_summary(
         result_rows.append(("Database errors", str(stats.database_errors)))
     if stats.metrics_errors:
         result_rows.append(("Metrics write errors", str(stats.metrics_errors)))
+    if stats.unexpected_errors:
+        result_rows.append(("Unexpected errors", str(stats.unexpected_errors)))
     _print_summary_section("Results", result_rows)
 
     performance_rows = [
@@ -952,6 +979,11 @@ def _run_metrics_snapshot(hostname: str) -> int:
         print_database_error(0, f"Failed to fetch decisions for metrics: {exc}")
         return 1
 
+    try:
+        source_host = get_source_host()
+    except (OSError, ValueError) as e:
+        print_database_error(0, f"Failed to read host hostname for metrics: {e}")
+        return 1
     lines: list[str] = []
     for alert in decisions:
         alert_id = get_alert_id(alert)
@@ -960,7 +992,7 @@ def _run_metrics_snapshot(hostname: str) -> int:
         lines.append(
             format_report_line(
                 measurement_name(hostname),
-                host=get_source_host(),
+                host=source_host,
                 alert_id=alert_id,
                 ip=get_alert_ip(alert),
                 scenario=get_alert_scenario(alert),
@@ -993,7 +1025,7 @@ def _metrics_outbox_is_saturated() -> bool:
     """
     try:
         return count_metric_points() >= int(outbox_limits()[0] * 0.9)
-    except sqlite3.Error as e:
+    except (OutboxError, sqlite3.Error) as e:
         print_database_error(0, f"Could not check metrics outbox saturation: {e}")
         return True
 
@@ -1047,6 +1079,7 @@ def _run(started_at: str) -> int:
     # Ensure the DB connection is closed cleanly on every exit path —
     # normal return, early error return, unhandled exception, or SIGTERM.
     atexit.register(close_connection)
+    atexit.register(close_outbox)
 
     with GracefulInterruptHandler() as interrupt_handler:
         if METRICS_ONLY:
@@ -1155,7 +1188,7 @@ def _run(started_at: str) -> int:
                 stats.metrics_errors += 1
                 print_database_error(0, str(e))
 
-        # Lifetime statistics — shown once per run so trends are visible in logs.
+        # Statistics of the retained rows (expired rows and tombstones are not counted), shown once per run.
         try:
             db_stats = get_alert_stats()
             if db_stats.get("total", 0) > 0:
@@ -1194,7 +1227,7 @@ def _run(started_at: str) -> int:
         alert_keys = [
             (alert_id, get_alert_ip(alert)) for alert in decisions if (alert_id := get_alert_id(alert)) is not None
         ]
-        processed_alert_ids = batch_check_processed_alerts(alert_keys)
+        processed_alert_ids = add_handled_subnets(alert_keys, batch_check_processed_alerts(alert_keys), handled_ips())
         stats.already_processed = len(processed_alert_ids)
 
         (
@@ -1227,79 +1260,82 @@ def _run(started_at: str) -> int:
         total_to_process = len(alerts_to_process)
         pacer = MailPacer(RUN_INTERVAL_SECONDS)
         send_phase_started = time.monotonic()
-
-        for processed, alert in enumerate(alerts_to_process, start=1):
-            if interrupt_handler.interrupted:
-                print_config_info("Interrupt received, stopping processing")
-                break
-
-            result = process_single_alert(alert, processed, total_to_process, hostname)
-
-            stats.total_processing_time += result.processing_time
-
-            if METRICS_ENABLED and result.finalized:
-                try:
-                    metric_lines.append(build_report_point(alert, result, hostname))
-                except (TypeError, ValueError) as e:
-                    stats.metrics_errors += 1
-                    print_database_error(result.alert_id or 0, f"Failed to build metrics point: {e}")
-
-            # Update statistics for real-time display
-            if result.success and result.recipient:
-                mails_sent_details.append((result.alert_id, result.ip, result.scenario, result.recipient))
-                stats.mails_sent += 1
-            elif result.error_type == "no_contact":
-                stats.no_contact += 1
-            elif result.error_type == "dns_error":
-                stats.dns_errors += 1
-            elif result.error_type == "send_error":
-                stats.send_errors += 1
-            elif result.error_type == "whitelisted":
-                stats.whitelisted_asns += 1
-            elif result.error_type == "already_handled":
-                stats.already_processed += 1
-
-            if result.db_error:
-                stats.database_errors += 1
-
-            pace_after_send(
-                pacer,
-                result,
-                remaining=total_to_process - processed,
-                elapsed_seconds=time.monotonic() - send_phase_started,
-                interrupt_handler=interrupt_handler,
-            )
-
-        # One batch write per run, also after an interrupt so already-sent
-        # reports are not held back. The points are spooled to SQLite first, so a
-        # failed write defers them to the next run instead of losing them — which
-        # matters because in metrics mode the report details are stored nowhere
-        # else. A deferred batch is therefore a warning, not a run failure; the
-        # outbox bounds in config.py decide when a prolonged outage becomes one
-        # (see _metrics_outbox_is_saturated).
-        flushed = True
-        if METRICS_ENABLED:
+        # Whatever ends this block, the points of already-sent mails reach the outbox (see the finally below).
+        try:
             try:
-                flushed = flush_points(metric_lines)
-            except MetricsError as e:
-                # Lost or pruned points, a failed QuestDB dedup gate (rows stay
-                # in the outbox) or a failed TTL: none may exit 0.
-                stats.metrics_errors += 1
-                print_database_error(0, str(e))
-        if not flushed:
-            print_log(
-                "WARNING",
-                TAGS["WARNING"],
-                f"Metrics points are queued for the next run ({METRICS_BACKEND} unreachable); mails were sent",
-            )
-            # Escalate only once the spool is close to its bound, i.e. when the
-            # next prune would start discarding points for real. A single
-            # unreachable-backend run is recoverable and must not flip the
-            # container unhealthy; an outage long enough to overflow the spool is
-            # the failure worth surfacing.
-            if _metrics_outbox_is_saturated():
-                stats.metrics_errors += 1
-
+                for processed, alert in enumerate(alerts_to_process, start=1):
+                    if interrupt_handler.interrupted:
+                        print_config_info("Interrupt received, stopping processing")
+                        break
+                    result = process_single_alert(alert, processed, total_to_process, hostname)
+                    stats.total_processing_time += result.processing_time
+                    if METRICS_ENABLED and result.finalized:
+                        try:
+                            metric_lines.append(build_report_point(alert, result, hostname))
+                        except (TypeError, ValueError) as e:
+                            stats.metrics_errors += 1
+                            print_database_error(result.alert_id or 0, f"Failed to build metrics point: {e}")
+                    # Update statistics for real-time display
+                    if result.success and result.recipient:
+                        mails_sent_details.append((result.alert_id, result.ip, result.scenario, result.recipient))
+                        stats.mails_sent += 1
+                    elif result.error_type == "no_contact":
+                        stats.no_contact += 1
+                    elif result.error_type == "dns_error":
+                        stats.dns_errors += 1
+                    elif result.error_type == "send_error":
+                        stats.send_errors += 1
+                    elif result.error_type == "whitelisted":
+                        stats.whitelisted_asns += 1
+                    elif result.error_type == "already_handled":
+                        stats.already_processed += 1
+                    if result.db_error:
+                        stats.database_errors += 1
+                    pace_after_send(
+                        pacer,
+                        result,
+                        remaining=total_to_process - processed,
+                        elapsed_seconds=time.monotonic() - send_phase_started,
+                        interrupt_handler=interrupt_handler,
+                    )
+            except Exception as e:
+                # Stop at the first unexpected error: sent mails must still reach the flush below.
+                stats.unexpected_errors += 1
+                print_error(f"Unexpected error while processing alerts, stopping: {e}")
+            # One batch write per run, also after an interrupt so already-sent
+            # reports are not held back. The points are spooled first, so a failed
+            # write defers them to the next run instead of losing them, which
+            # matters because in metrics mode the report details are stored nowhere
+            # else. A deferred batch is a warning, not a run failure; the outbox
+            # bounds decide when a prolonged outage becomes one
+            # (see _metrics_outbox_is_saturated).
+            flushed = True
+            if METRICS_ENABLED:
+                try:
+                    batch = metric_lines[:]
+                    metric_lines.clear()
+                    flushed = flush_points(batch)
+                except MetricsError as e:
+                    # Lost or pruned points, a failed QuestDB dedup gate (rows stay
+                    # in the outbox) or a failed TTL: none may exit 0.
+                    stats.metrics_errors += 1
+                    print_database_error(0, str(e))
+            if not flushed:
+                print_log(
+                    "WARNING",
+                    TAGS["WARNING"],
+                    f"Metrics points are queued for the next run ({METRICS_BACKEND} unreachable); mails were sent",
+                )
+                # Escalate only once the spool is close to its bound, i.e. when the
+                # next prune would start discarding points for real. A single
+                # unreachable-backend run is recoverable and must not flip the
+                # container unhealthy.
+                if _metrics_outbox_is_saturated():
+                    stats.metrics_errors += 1
+        finally:
+            # Left over only when the block was left by a non-Exception exit.
+            if metric_lines:
+                spool_metric_points(metric_lines)
         print_detailed_summary(stats, len(decisions), len(alerts_to_process), mails_sent_details)
 
         error_count = stats.total_errors()
@@ -1317,7 +1353,7 @@ def _run(started_at: str) -> int:
         # real persistence problem (disk full, locked DB) and are surfaced.
         if interrupt_handler.interrupted:
             return 130
-        if stats.database_errors or stats.metrics_errors:
+        if stats.database_errors or stats.metrics_errors or stats.unexpected_errors:
             return 1
         return 0
 

@@ -2,19 +2,18 @@
 #
 # crowdsec-metrics-exporter/app/config.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
 Configuration for the CrowdSec metrics exporter.
-Reads settings.env and the process environment into module-level constants, with defaults.
+Reads the process environment into module-level constants, with defaults.
 """
 
 import ipaddress
 import os
-import re
-from pathlib import Path
 
-from gillbates_questdb_client import DownsamplingProfile, parse_ttl, ttl_days
+from gillbates_questdb_client import parse_ttl, ttl_days
 
 from .boot_log import LOG, LOG_SOURCE
 from .derived import (
@@ -24,8 +23,6 @@ from .derived import (
     split_endpoint,
     timeout_cap_seconds,
 )
-
-BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 def _exit(message: str) -> SystemExit:
@@ -47,6 +44,14 @@ def _env_bool(name: str, default: bool) -> bool:
     raise _exit(f"Config Error: {name} must be 'true' or 'false', got {raw!r}")
 
 
+def _env_secret(name: str, default: str = "") -> str:
+    """Read a credential verbatim; CR, LF and NUL would corrupt the HTTP header or request that carries it."""
+    value = os.getenv(name, default)
+    if any(ch in value for ch in "\r\n\x00"):
+        raise _exit(f"Config Error: {name} contains invalid control characters (CR/LF/NUL)")
+    return value
+
+
 def _env_int(name: str, default: int, *, minimum: int, maximum: int | None = None) -> int:
     """Read an integer setting; a set but unusable value aborts startup instead of falling back."""
     raw = os.getenv(name)
@@ -62,69 +67,8 @@ def _env_int(name: str, default: int, *, minimum: int, maximum: int | None = Non
     return value
 
 
-def _parse_env_line(line: str) -> tuple[str, str] | None:
-    """Parse a single KEY=VALUE line, dotenv-style.
-
-    Returns None for blank lines, comments, and lines without a valid KEY.
-    Supports an optional leading 'export ' prefix and strips a single layer of
-    matching single or double quotes from the value. Unquoted values have
-    surrounding whitespace stripped.
-    """
-    stripped = line.strip()
-    if not stripped or stripped.startswith("#"):
-        return None
-
-    if stripped.startswith("export "):
-        stripped = stripped[len("export ") :].lstrip()
-
-    if "=" not in stripped:
-        return None
-
-    key, _, value = stripped.partition("=")
-    key = key.strip()
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-        return None
-
-    value = value.strip()
-    # A quoted value may be followed by whitespace and a '#' comment; a '#' inside the quotes is data.
-    quoted = re.fullmatch(r"([\"'])(.*?)\1(?:\s+#.*)?", value)
-    if quoted:
-        value = quoted.group(2)
-    else:
-        # Unquoted values: dotenv semantics treat whitespace followed by '#'
-        # as the start of an inline comment. A '#' directly abutting the
-        # preceding character is kept as part of the value.
-        match = re.search(r"\s#", value)
-        if match:
-            value = value[: match.start()].strip()
-
-    return key, value
-
-
-def load_settings_env(path: Path, *, override: bool) -> None:
-    """Load KEY=VALUE pairs from an env file into os.environ.
-
-    A missing file is not an error. This exporter loads with override=True,
-    so settings.env always wins over the ambient environment.
-    """
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return
-
-    for line in text.splitlines():
-        parsed = _parse_env_line(line)
-        if parsed is None:
-            continue
-        key, value = parsed
-        if override or key not in os.environ:
-            os.environ[key] = value
-
-
-load_settings_env(BASE_DIR / "settings.env", override=True)
-
-
-RUN_ONCE = os.getenv("RUN_ONCE", "").strip().lower() == "true"
+# Exact match, like docker/entrypoint.sh and the image health check, so all three agree on one-shot mode.
+RUN_ONCE = os.getenv("RUN_ONCE", "") == "true"
 RUN_INTERVAL_SECONDS = schedule_interval_seconds(os.environ)
 # Request timeouts follow the schedule; the LAPI client tries them in order after a timeout.
 CROWDSEC_LAPI_TIMEOUTS = lapi_timeouts(RUN_INTERVAL_SECONDS)
@@ -134,12 +78,12 @@ HOSTNAME_OVERRIDE = os.getenv("HOSTNAME_OVERRIDE", "")
 
 # Console log level: DEBUG, INFO (default), WARNING or ERROR. DEBUG additionally
 # surfaces the line-protocol sample lines.
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip().upper()
+LOG_LEVEL = os.getenv("LOG_LEVEL", "").strip().upper() or "INFO"
 if LOG_LEVEL not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
     raise _exit(f"Config Error: LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR, got {LOG_LEVEL!r}")
 
 # Metrics backend selection: "influxdb2" (default) or "questdb"
-METRICS_BACKEND = os.getenv("METRICS_BACKEND", "influxdb2").strip().lower()
+METRICS_BACKEND = os.getenv("METRICS_BACKEND", "").strip().lower() or "influxdb2"
 if METRICS_BACKEND not in {"influxdb2", "questdb"}:
     raise _exit(f"Config Error: METRICS_BACKEND must be 'influxdb2' or 'questdb', got {METRICS_BACKEND!r}")
 
@@ -151,9 +95,7 @@ if METRICS_BACKEND not in {"influxdb2", "questdb"}:
 # host, while these credentials are only valid against the LAPI.
 CROWDSEC_LAPI_URL = os.getenv("CROWDSEC_LAPI_URL", "").strip()
 CROWDSEC_LAPI_MACHINE_ID = os.getenv("CROWDSEC_LAPI_MACHINE_ID", "").strip()
-CROWDSEC_LAPI_PASSWORD = os.getenv("CROWDSEC_LAPI_PASSWORD", "")
-if any(ch in CROWDSEC_LAPI_PASSWORD for ch in "\r\n\x00"):
-    raise _exit("Config Error: CROWDSEC_LAPI_PASSWORD contains invalid control characters (CR/LF/NUL)")
+CROWDSEC_LAPI_PASSWORD = _env_secret("CROWDSEC_LAPI_PASSWORD")
 
 # Fallback for direct host runs: CrowdSec's own watcher credentials file, used
 # when the URL, machine ID or password is not supplied via the environment.
@@ -165,22 +107,17 @@ CROWDSEC_LAPI_VALIDATE_CERTIFICATE = _env_bool("CROWDSEC_LAPI_VALIDATE_CERTIFICA
 
 
 def _require_bare_host(name: str, raw: str) -> str:
-    """Return raw as a bare host name, aborting on scheme, port or path.
+    """Return raw as a bare host name, aborting on an empty host, path, port or stray characters.
 
-    `influxdb.py` and `questdb.py` assemble the endpoint
-    themselves (`{protocol}://{host}:{port}/...`), so a value like
-    "https://host" would produce "https://https://host:443/write" and fail as
-    an opaque DNS error. Reject it at startup with a message that names the
-    fix instead.
+    The InfluxDB and QuestDB clients assemble the endpoint from separate host,
+    port and TLS settings, so anything beyond the host would produce a URL that
+    fails later as an opaque DNS or connection error.
     """
     host = raw.strip().rstrip("/")
-    if "://" in host:
-        scheme, _, remainder = host.partition("://")
-        raise _exit(
-            f"Config Error: {name} must be a bare host name without a scheme. "
-            f"Use {name}={remainder.split('/')[0]} and control the scheme via "
-            f"{name.rsplit('_', 1)[0]}_USE_HTTPS (got {scheme}://...)"
-        )
+    if not host:
+        raise _exit(f"Config Error: {name} has no host name, got {raw!r}")
+    if any(ch.isspace() or not ch.isprintable() for ch in host):
+        raise _exit(f"Config Error: {name} must not contain whitespace or control characters, got {raw!r}")
     if "/" in host:
         raise _exit(f"Config Error: {name} must be a host name without a path, got {raw!r}")
     if any(ch in host for ch in "?#@"):
@@ -198,9 +135,7 @@ def _require_bare_host(name: str, raw: str) -> str:
         except ValueError:
             raise _exit(f"Config Error: {name} has a malformed IPv6 literal, got {raw!r}") from None
     elif ":" in host:
-        raise _exit(
-            f"Config Error: {name} must not include a port; set {name.rsplit('_', 1)[0]}_PORT instead (got {raw!r})"
-        )
+        raise _exit(f"Config Error: {name} must not include a port; use http(s)://host[:port] in {name} (got {raw!r})")
     return host
 
 
@@ -208,7 +143,7 @@ def _resolve_endpoint(prefix: str, *, bare_https: bool, bare_port: int) -> tuple
     """Return host, port and TLS flag of `<prefix>_URL`.
 
     A `http(s)://host[:port]` value carries all three (the port defaults to the scheme's). A bare
-    host keeps the previous behavior: `<prefix>_PORT` and `<prefix>_USE_HTTPS` still apply to it.
+    host takes its port and scheme from the deprecated `<prefix>_PORT` and `<prefix>_USE_HTTPS`.
     """
     name = f"{prefix}_URL"
     raw = os.getenv(name, "").strip() or "localhost"
@@ -218,7 +153,7 @@ def _resolve_endpoint(prefix: str, *, bare_https: bool, bare_port: int) -> tuple
         raise _exit(f"Config Error: {e}") from None
     if split is not None:
         host, port, https = split
-        return host, port or (443 if https else 80), https
+        return host, port if port is not None else (443 if https else 80), https
     host = _require_bare_host(name, raw)
     port = _env_int(f"{prefix}_PORT", bare_port, minimum=1, maximum=65535)
     return host, port, _env_bool(f"{prefix}_USE_HTTPS", bare_https)
@@ -227,15 +162,15 @@ def _resolve_endpoint(prefix: str, *, bare_https: bool, bare_port: int) -> tuple
 # InfluxDB configuration
 INFLUXDB_URL, INFLUXDB_PORT, INFLUXDB_USE_HTTPS = _resolve_endpoint("INFLUXDB", bare_https=True, bare_port=443)
 INFLUXDB_VALIDATE_CERTIFICATE = _env_bool("INFLUXDB_VALIDATE_CERTIFICATE", True)
-INFLUXDB_ORGANIZATION = os.getenv("INFLUXDB_ORGANIZATION", "myOrg")
-INFLUXDB_BUCKET = os.getenv("INFLUXDB_BUCKET", "crowdsec")
+INFLUXDB_ORGANIZATION = os.getenv("INFLUXDB_ORGANIZATION", "").strip() or "myOrg"
+INFLUXDB_BUCKET = os.getenv("INFLUXDB_BUCKET", "").strip() or "crowdsec"
 
 # InfluxDB Security Settings. The TLS version bounds live in
 # `gillbates_influxdb_client.hardened_tls_context` (TLS 1.2 to 1.3); only the
 # cipher list is configured here.
 INFLUXDB_CIPHERS = "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20:!aNULL:!MD5:!DSS"
 
-INFLUXDB_TOKEN = os.getenv("INFLUXDB_TOKEN", "")
+INFLUXDB_TOKEN = _env_secret("INFLUXDB_TOKEN")
 if METRICS_BACKEND == "influxdb2" and not INFLUXDB_TOKEN:
     raise _exit("Config Error: METRICS_BACKEND=influxdb2 requires INFLUXDB_TOKEN")
 
@@ -244,18 +179,21 @@ if METRICS_BACKEND == "influxdb2" and not INFLUXDB_TOKEN:
 QUESTDB_URL, QUESTDB_PORT, QUESTDB_USE_HTTPS = _resolve_endpoint("QUESTDB", bare_https=False, bare_port=9000)
 QUESTDB_VALIDATE_CERTIFICATE = _env_bool("QUESTDB_VALIDATE_CERTIFICATE", True)
 QUESTDB_TABLE = os.getenv("QUESTDB_TABLE", "").strip() or "crowdsec"
-QUESTDB_TOKEN = os.getenv("QUESTDB_TOKEN", "")
-QUESTDB_USERNAME = os.getenv("QUESTDB_USERNAME", "")
-QUESTDB_PASSWORD = os.getenv("QUESTDB_PASSWORD", "")
+QUESTDB_TOKEN = _env_secret("QUESTDB_TOKEN")
+QUESTDB_USERNAME = _env_secret("QUESTDB_USERNAME")
+QUESTDB_PASSWORD = _env_secret("QUESTDB_PASSWORD")
 
 # Retention applied to the QuestDB table after each write (ALTER TABLE ... SET
 # TTL). Default 365d; "0" disables.
-_QUESTDB_TTL_RAW = os.getenv("QUESTDB_TTL", "365d")
+_QUESTDB_TTL_RAW = os.getenv("QUESTDB_TTL", "").strip() or "365d"
 try:
     QUESTDB_TTL = parse_ttl(_QUESTDB_TTL_RAW)
     QUESTDB_TTL_DAYS = ttl_days(_QUESTDB_TTL_RAW)
 except ValueError as _e:
     raise _exit(f"Config Error: {_e}") from None
+# The package counts whole days and a day count of 0 lifts the TTL, so a shorter TTL would switch retention off.
+if QUESTDB_TTL is not None and not QUESTDB_TTL_DAYS:
+    raise _exit(f"Config Error: QUESTDB_TTL must be 0 or at least 1d, got {_QUESTDB_TTL_RAW!r}")
 
 
 # QuestDB downsampling ------------------------------------------------------
@@ -263,16 +201,11 @@ except ValueError as _e:
 # long-term history into a materialized rollup view, which then carries
 # QUESTDB_TTL. The intervals suit ban data: one row per decision, not a
 # per-second gauge.
-QUESTDB_DOWNSAMPLING_PROFILES: dict[str, DownsamplingProfile] = {
-    "low": DownsamplingProfile(raw_retention_days=90, rollup_interval="1h"),
-    "medium": DownsamplingProfile(raw_retention_days=30, rollup_interval="1h"),
-    "high": DownsamplingProfile(raw_retention_days=7, rollup_interval="6h"),
+QUESTDB_DOWNSAMPLING_PROFILES: dict[str, tuple[int, str]] = {
+    "low": (90, "1h"),
+    "medium": (30, "1h"),
+    "high": (7, "6h"),
 }
-# Bumping this changes the rollup view name, so a definition change is additive
-# instead of conflicting with a view an older build created.
-QUESTDB_DOWNSAMPLING_SCHEMA_VERSION = 1
-QUESTDB_DOWNSAMPLING_STATE_TABLE = "_crowdsec_downsampling"
-QUESTDB_DOWNSAMPLING_DISABLED_PROFILE = "disabled"
 
 QUESTDB_DOWNSAMPLING = os.getenv("QUESTDB_DOWNSAMPLING", "").strip().lower()
 if QUESTDB_DOWNSAMPLING and QUESTDB_DOWNSAMPLING not in QUESTDB_DOWNSAMPLING_PROFILES:
@@ -325,10 +258,7 @@ __all__ = [
     "LOG_SOURCE",
     "METRICS_BACKEND",
     "QUESTDB_DOWNSAMPLING",
-    "QUESTDB_DOWNSAMPLING_DISABLED_PROFILE",
     "QUESTDB_DOWNSAMPLING_PROFILES",
-    "QUESTDB_DOWNSAMPLING_SCHEMA_VERSION",
-    "QUESTDB_DOWNSAMPLING_STATE_TABLE",
     "QUESTDB_PASSWORD",
     "QUESTDB_PORT",
     "QUESTDB_TABLE",

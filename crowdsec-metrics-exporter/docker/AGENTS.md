@@ -18,7 +18,7 @@ uses the `default` dependency group from this tool's own `pyproject.toml`.
 | `docker-compose.yml` | Compose service with a tmpfs (`mode=1777`) at `/tmp` for the heartbeat, `restart: always`, no added capabilities; no Docker socket; the only mount is the host's `/etc/hostname` (read-only); scheduling lives in `settings.env` |
 | `entrypoint.sh` | Creates `/tmp/state` as the unprivileged user, runs `main.py` once or periodically, and updates the heartbeat |
 | `settings.env.example` | Container configuration template |
-| `Dockerfile.dockerignore` | BuildKit allowlist for the repo-root build context: only `crowdsec-metrics-exporter/pyproject.toml`, `app/`, `main.py`, `docker/entrypoint.sh` and `.github/scripts/private_requirements.py` (selects this tool's wheels) get in; `**/tests/` and `**/AGENTS.md` are excluded explicitly. The root `.dockerignore` is the fallback for legacy builders |
+| `Dockerfile.dockerignore` | BuildKit allowlist for the repo-root build context: only `crowdsec-metrics-exporter/pyproject.toml`, `app/`, `main.py`, `docker/entrypoint.sh` and `.github/scripts/private_wheels.py` and `uv.lock` (checks the staged wheels) get in; `**/tests/` and `**/AGENTS.md` are excluded explicitly. The root `.dockerignore` is the fallback for legacy builders |
 
 ## Working in this directory
 

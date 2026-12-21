@@ -153,9 +153,9 @@ table above):
    table above, and copy the rows with `INSERT INTO new SELECT * FROM old`; the
    upsert keys collapse the duplicates.
 3. Rename the old table out of the way and the new one to the original name.
-4. Bump `QUESTDB_DOWNSAMPLING_SCHEMA_VERSION` in the tool's `app/config.py`
-   when downsampling is on: a rollup view stays bound to the old base table, so the swapped table
-   needs a new view.
+4. When downsampling is on, drop the rollup view of the table: a view stays bound to the old
+   base table, and its name depends only on the rollup definition, so the tool would keep it.
+   Dropping it lets the next write create a view on the swapped table.
 5. Start the tool and check that the gate reports dedup as verified.
 
 ## Retention
@@ -208,22 +208,18 @@ carried over. `METRICS_ONLY` snapshot points (`status=observed`) land in the
 same table and are counted under that status. The dimensions are a subset of
 the table's dedup keys, as QuestDB requires for a view over a deduplicated
 table ([Materialized views](https://questdb.com/docs/concepts/materialized-views/)). The view is named
-`<table>_rollup_<interval>_v<schema version>`, so a later definition change
-creates a new view instead of altering an existing one.
+`<table>_rollup_<interval>_v<definition hash>`, so a later definition change
+creates a new view. Upgrading keeps the old views under their existing names. New views fill from the raw rows still available in QuestDB.
 
-Order in both tools after a successful write: create the view if missing,
-set the view's TTL, check `materialized_views()`, set the raw TTL, then publish
-the effective state. The raw TTL is only shortened once the view is `valid` and
-`refresh_base_table_txn` has reached `base_table_txn`. A view that is still
-refreshing keeps the full raw retention and does not fail the run; an `invalid`
-view, failed DDL or an unreadable status keeps it too but exits `1`. QuestDB
-documents `REFRESH MATERIALIZED VIEW ... FULL` as the recovery for an invalid
-view; it deletes the view's data and is never run automatically.
+After a successful write, the retention engine creates missing views, sets their TTL
+and waits for the views to reach the write's base-table transaction before applying
+the shorter raw TTL. A pending view keeps the full raw window where the tool owns
+the TTL. A retention failure exits with status `1` after the write.
 
-!!! warning "Switching a profile off does not restore raw history"
-    Clearing `QUESTDB_DOWNSAMPLING` puts `QUESTDB_TTL` back on the raw table at
-    the next successful write, but rows the shorter window already dropped are
-    gone — only the rollup view still covers that period, and it is kept.
+The engine changes a TTL only when there is no TTL yet or its own ledger confirms
+ownership. TTLs from an earlier deployment without a matching ledger entry stay in
+force. Switching a profile off restores the configured window only when the engine
+owns the raw TTL. Previously expired rows remain unavailable in the raw table.
 
 The events table is deliberately excluded. QuestDB requires a materialized
 view's non-aggregate columns to be a subset of the base table's `DEDUP` keys,
@@ -233,33 +229,19 @@ resolution for the whole `QUESTDB_TTL` window.
 
 ### The effective retention is queryable
 
-Both tools write the configured TTL and the effective profile into the shared
-`_crowdsec_downsampling` table (one row per `table_name`) after each run, so a
-dashboard does not have to read `settings.env`. The row is written only after
-the raw TTL is in force, and `enabled` is true only for a valid, caught-up
-rollup; a refreshing or failed rollup is published as `disabled` with the full
-raw window:
-
-| Column | Meaning |
-|---|---|
-| `table_name` | The table this row describes |
-| `profile` | Active profile, or `disabled` |
-| `schema_version` | Rollup definition version |
-| `enabled` | Whether a rollup is in effect |
-| `raw_days` | Days of full-resolution history |
-| `rollup_interval`, `rollup_view` | Sample interval and view name, empty when disabled |
-| `total_ttl` | The configured `QUESTDB_TTL`, e.g. `365 DAYS` |
-
-`raw_days` counts whole days. A value of `0` can mean that TTL is disabled or
-that the configured TTL is shorter than one day; check `total_ttl` to tell them
-apart.
+The exporter records retention in `_crowdsec_exporter_retention` and the reporter
+in `_crowdsec_reporter_retention`. Each ledger records the managed TTL of the
+raw table and rollup views. The raw-table row also reports the current status
+(`active`, `pending`, `disabled` or `failed`) and the planned views.
 
 ```sql
-SELECT * FROM _crowdsec_downsampling
+SELECT table_name, status, ttl_days, views
+FROM _crowdsec_exporter_retention
+WHERE object = table_name
 LATEST ON timestamp PARTITION BY table_name;
 ```
 
-A row is only appended when the state actually changed.
+Check `tables()` for the actual TTL when the ledger has no managed value.
 
 ## Write behaviour and failure
 

@@ -2,6 +2,7 @@
 #
 # crowdsec-metrics-exporter/app/crowdsec.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
@@ -13,7 +14,6 @@ binds it to the exporter's settings and its failure policy. No Docker socket is 
 would be equivalent to root on the host.
 """
 
-import logging
 import socket
 import time
 from collections.abc import Callable
@@ -53,7 +53,6 @@ __all__ = [
     "short_scenario",
 ]
 
-logger = logging.getLogger(__name__)
 
 HOST_HOSTNAME_PATH = Path("/run/host/hostname")
 
@@ -70,8 +69,11 @@ LAPI_CREDENTIALS_HINT = (
 
 def get_hostname() -> str:
     """Return the configured or mounted host name, falling back for direct runs."""
-    if HOSTNAME_OVERRIDE.strip():
-        return HOSTNAME_OVERRIDE.strip()
+    override = HOSTNAME_OVERRIDE.strip()
+    if override:
+        if any(char in override for char in "\r\n\x00"):
+            raise ValueError("HOSTNAME_OVERRIDE contains invalid control characters (CR/LF/NUL)")
+        return override
     try:
         hostname = HOST_HOSTNAME_PATH.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
@@ -184,17 +186,18 @@ def get_crowdsec_alerts(since: str) -> list[dict[str, Any]]:
     print_info(f"Retrieving alerts with events from CrowdSec LAPI (since {since})")
     started = time.monotonic()
     params = {"since": since}
-    problems: list[str] = []
 
     def fetch(client: LapiClient) -> Any:
+        # Local to each attempt, so a timeout retry does not inherit problems of the abandoned attempt.
+        problems: list[str] = []
         try:
             alerts = _fetch_all_alerts(client, params)
         except CrowdSecIncompleteFetchError as e:
             alerts = e.alerts
             problems.append(str(e))
-        return alerts, client.fetch_alert_details(alerts)
+        return alerts, client.fetch_alert_details(alerts), problems
 
-    alerts, enriched = _with_adaptive_timeout(fetch)
+    alerts, enriched, problems = _with_adaptive_timeout(fetch)
     if enriched.fetched:
         print_info(f"Fetched event detail for {enriched.fetched} of {len(alerts)} alerts")
     if enriched.failed:

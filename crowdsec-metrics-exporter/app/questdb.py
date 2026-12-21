@@ -2,6 +2,7 @@
 #
 # crowdsec-metrics-exporter/app/questdb.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
@@ -17,20 +18,19 @@ from gillbates_questdb_client import (
     LogSink,
     QuestDBClient,
     QuestDBConfig,
-    RetentionSettings,
-    RollupSpec,
+    QuestDBQueryError,
+    RetentionEngine,
+    RetentionPolicy,
+    RetentionStatus,
+    Rollup,
 )
 
 from .config import (
     QUESTDB_DOWNSAMPLING,
-    QUESTDB_DOWNSAMPLING_DISABLED_PROFILE,
     QUESTDB_DOWNSAMPLING_PROFILES,
-    QUESTDB_DOWNSAMPLING_SCHEMA_VERSION,
-    QUESTDB_DOWNSAMPLING_STATE_TABLE,
     QUESTDB_PASSWORD,
     QUESTDB_PORT,
     QUESTDB_TOKEN,
-    QUESTDB_TTL,
     QUESTDB_TTL_DAYS,
     QUESTDB_URL,
     QUESTDB_USE_HTTPS,
@@ -41,12 +41,10 @@ from .config import (
 from .logger import print_debug, print_error, print_info, print_success, print_warning
 
 __all__ = [
-    "RollupSpec",
     "apply_questdb_retention",
     "build_client",
     "ensure_questdb_table",
     "ensure_questdb_version",
-    "questdb_rollup_baseline",
     "send_to_questdb",
 ]
 
@@ -77,9 +75,6 @@ _LOG = LogSink(debug=_debug, info=_info, success=_success, warning=_warning, err
 
 def build_client(
     *,
-    downsampling: str = QUESTDB_DOWNSAMPLING,
-    ttl: str | None = QUESTDB_TTL,
-    ttl_days: int | None = QUESTDB_TTL_DAYS,
     transport=None,
     sleep=time.sleep,
 ) -> QuestDBClient:
@@ -96,16 +91,7 @@ def build_client(
             timeout=REQUEST_TIMEOUT_CAP,
         ),
         log=_LOG,
-        retention=RetentionSettings(
-            ttl=ttl,
-            ttl_days=ttl_days,
-            downsampling=downsampling,
-            profiles=QUESTDB_DOWNSAMPLING_PROFILES,
-            schema_version=QUESTDB_DOWNSAMPLING_SCHEMA_VERSION,
-            state_table=QUESTDB_DOWNSAMPLING_STATE_TABLE,
-            disabled_profile=QUESTDB_DOWNSAMPLING_DISABLED_PROFILE,
-            duplicate_cleanup_hint="See the duplicate cleanup runbook in docs/reference/metrics-backends.md",
-        ),
+        duplicate_cleanup_hint="See the duplicate cleanup runbook in docs/reference/metrics-backends.md",
         transport=transport,
         sleep=sleep,
     )
@@ -132,11 +118,36 @@ def ensure_questdb_table(table: str, keys: tuple[str, ...]) -> bool:
     return _CLIENT.ensure_table(table, keys)
 
 
-def questdb_rollup_baseline(table: str, rollup: RollupSpec | None) -> int | None:
-    """Base-table transaction of the rollup view before this run writes."""
-    return _CLIENT.rollup_baseline(table, rollup)
+def _execute_retention(sql: str) -> list:
+    rows = _CLIENT.query(sql, warning_prefix="QuestDB retention statement failed")
+    if rows is None:
+        message = "QuestDB retention statement failed"
+        raise QuestDBQueryError(message)
+    return rows
 
 
-def apply_questdb_retention(table: str, rollup: RollupSpec | None, baseline_txn: int | None = None) -> bool:
-    """Verify the rollup, apply the raw TTL, then publish the effective state."""
-    return _CLIENT.apply_retention(table, rollup, baseline_txn)
+_RETENTION = RetentionEngine(_execute_retention, state_table="_crowdsec_exporter_retention")
+
+
+def apply_questdb_retention(table: str, *, include_rollup: bool = True) -> bool:
+    """Apply retention after the successful write and report whether it failed."""
+    profile = QUESTDB_DOWNSAMPLING if include_rollup else ""
+    raw_days, interval = QUESTDB_DOWNSAMPLING_PROFILES.get(profile, (0, ""))
+    full_days = QUESTDB_TTL_DAYS or 0
+    rollups = (alert_rollup(table, interval),) if profile else ()
+    policy = RetentionPolicy(table, rollups=rollups, raw_days=raw_days, full_days=full_days, view_days=full_days)
+    return _RETENTION.run(policy).status is not RetentionStatus.FAILED
+
+
+def alert_rollup(table: str, interval: str) -> Rollup:
+    """Keep alert counts by host, country and scenario."""
+    return Rollup(
+        table,
+        interval,
+        dimensions=("host", "country", "scenario"),
+        aggregates=(
+            ("decisions_count", "count", ""),
+            ("events_count_sum", "sum", "events_count"),
+            ("events_count_max", "max", "events_count"),
+        ),
+    )

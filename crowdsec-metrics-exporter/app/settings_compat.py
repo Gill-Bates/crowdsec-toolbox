@@ -2,10 +2,11 @@
 #
 # crowdsec-metrics-exporter/app/settings_compat.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
-Warns once about settings that earlier releases read and this release no longer does.
+Warns once about removed or deprecated settings.
 
 Run as `python -m app.settings_compat` by the container entrypoint, which then sets
 `SETTINGS_CHECKED` so the per-run `main.py` stays quiet. It never imports `app.config`.
@@ -19,7 +20,7 @@ from .boot_log import LOG
 
 CHECKED_MARKER = "SETTINGS_CHECKED"
 
-# Names whose value is now derived at runtime; the value is not read.
+# Names whose value is derived at runtime; the value is not read.
 DERIVED = (
     "CROWDSEC_LAPI_TIMEOUT",
     "CROWDSEC_ALERT_LIMIT",
@@ -38,7 +39,7 @@ ALIASES = {"RUN_EVERY_HOUR": "RUN_INTERVAL (seconds)"}
 
 
 def removed_setting_messages(environ: Mapping[str, str]) -> list[str]:
-    """Return one warning per set variable that is no longer a setting."""
+    """Return one warning per set variable that is removed or deprecated (the deprecated ones are still honored)."""
     messages = [
         f"{name} is no longer read; its value is now derived at runtime. Remove it from your settings"
         for name in DERIVED

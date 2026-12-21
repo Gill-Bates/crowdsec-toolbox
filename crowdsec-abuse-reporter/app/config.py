@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/app/config.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 import ipaddress
@@ -10,79 +11,13 @@ import re
 from pathlib import Path
 from typing import NoReturn
 
-from gillbates_questdb_client import DownsamplingProfile, parse_ttl, ttl_days
+from gillbates_questdb_client import parse_ttl, ttl_days
 from gillbates_smtp_client import EMAIL_REGEX
 
 from app.adaptive import Endpoint, autowhitelist_interval, parse_endpoint, retention_days, run_interval_seconds
 from app.logger import print_error, print_warning
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-SETTINGS_PATH = Path(os.getenv("SETTINGS_PATH", str(BASE_DIR / "settings.env")))
-
-
-def _parse_env_line(line: str) -> tuple[str, str] | None:
-    """Parse a single KEY=VALUE line, dotenv-style.
-
-    Returns None for blank lines, comments, and lines without a valid KEY.
-    Supports an optional leading 'export ' prefix and strips a single layer of
-    matching single or double quotes from the value. Unquoted values have
-    surrounding whitespace stripped (python-dotenv semantics); quoted values
-    keep their contents byte-for-byte, so a password with leading/trailing
-    spaces survives when quoted.
-    """
-    stripped = line.strip()
-    if not stripped or stripped.startswith("#"):
-        return None
-
-    if stripped.startswith("export "):
-        stripped = stripped[len("export ") :].lstrip()
-
-    if "=" not in stripped:
-        return None
-
-    key, _, value = stripped.partition("=")
-    key = key.strip()
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-        return None
-
-    value = value.strip()
-    # A quoted value may be followed by whitespace and a '#' comment; a '#' inside the quotes is data.
-    quoted = re.fullmatch(r"([\"'])(.*?)\1(?:\s+#.*)?", value)
-    if quoted:
-        value = quoted.group(2)
-    else:
-        # Unquoted values: dotenv semantics treat whitespace followed by '#'
-        # as the start of an inline comment. A '#' directly abutting the
-        # preceding character is kept as part of the value.
-        match = re.search(r"\s#", value)
-        if match:
-            value = value[: match.start()].strip()
-
-    return key, value
-
-
-def load_settings_env(path: Path, *, override: bool) -> None:
-    """Load KEY=VALUE pairs from an env file into os.environ.
-
-    A missing file is not an error. When override is False, existing
-    environment variables win (this matters for Docker, which sets
-    variables via env_file before this loader runs).
-    """
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return
-
-    for line in text.splitlines():
-        parsed = _parse_env_line(line)
-        if parsed is None:
-            continue
-        key, value = parsed
-        if override or key not in os.environ:
-            os.environ[key] = value
-
-
-load_settings_env(SETTINGS_PATH, override=False)
 
 
 def _log_config_warning(message: str) -> None:
@@ -128,14 +63,26 @@ def _get_int_env(name: str, default: int, *, minimum: int = 0) -> int:
     try:
         value = int(os.getenv(name, str(default)).strip())
     except ValueError:
-        _log_config_warning(f"Invalid {name}, using default {default}")
+        _log_config_warning(f"Invalid {name}, ignoring it")
         return default
 
     if value < minimum:
-        _log_config_warning(f"{name} below {minimum}, using default {default}")
+        _log_config_warning(f"{name} below {minimum}, ignoring it")
         return default
 
     return value
+
+
+def _legacy_https_flag(name: str, raw: str) -> bool | None:
+    """Parse a leftover `<name>_USE_HTTPS`; an unknown spelling is ignored, never read as HTTP."""
+    value = raw.lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    if value:
+        _log_config_warning(f"Invalid {name}_USE_HTTPS {raw!r}, ignoring it")
+    return None
 
 
 def _get_bool_env(name: str, default: bool) -> bool:
@@ -232,12 +179,12 @@ CROWDSEC_LAPI_MACHINE_ID = os.getenv("CROWDSEC_LAPI_MACHINE_ID", "").strip()
 # auth failures in unattended runs. Only reject what cannot appear in a header.
 CROWDSEC_LAPI_PASSWORD = os.getenv("CROWDSEC_LAPI_PASSWORD", "")
 _reject_control_chars("CROWDSEC_LAPI_PASSWORD", CROWDSEC_LAPI_PASSWORD)
-CROWDSEC_LAPI_CREDENTIALS_PATH = os.getenv(
-    "CROWDSEC_LAPI_CREDENTIALS_PATH", "/etc/crowdsec/local_api_credentials.yaml"
-).strip()
+CROWDSEC_LAPI_CREDENTIALS_PATH = (
+    os.getenv("CROWDSEC_LAPI_CREDENTIALS_PATH", "").strip() or "/etc/crowdsec/local_api_credentials.yaml"
+)
 CROWDSEC_LAPI_VALIDATE_CERTIFICATE = _get_bool_env("CROWDSEC_LAPI_VALIDATE_CERTIFICATE", True)
 
-SMTP_SERVER = os.getenv("SMTP_SERVER", "smtp.example.com")
+SMTP_SERVER = os.getenv("SMTP_SERVER", "").strip() or "smtp.example.com"
 
 
 def _get_port_env(name: str, default: int) -> int:
@@ -267,7 +214,9 @@ GEOIP_DIR = Path(os.getenv("GEOIP_DIR", "").strip() or (DATA_DIR / "geolite2"))
 
 # Logging verbosity for the stdlib logger (crowdsec.py, reportbody.py, …).
 # DEBUG surfaces decision/alert key matching and IP detection traces.
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip() or "INFO"
+LOG_LEVEL = os.getenv("LOG_LEVEL", "").strip().upper() or "INFO"
+if LOG_LEVEL not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
+    _fail_clean(f"LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR, got {LOG_LEVEL!r}")
 
 
 # Optional time-series export of report outcomes, same variable names as
@@ -290,6 +239,8 @@ def _backend_endpoint(
     raw = os.getenv(f"{name}_URL", "").strip() or default_host
     legacy_port = os.getenv(f"{name}_PORT", "").strip()
     legacy_https = os.getenv(f"{name}_USE_HTTPS", "").strip()
+    if legacy_port and not (legacy_port.isascii() and legacy_port.isdecimal()):
+        _log_config_warning(f"Invalid {name}_PORT, ignoring it")
     if legacy_port or legacy_https:
         _log_config_warning(
             f"{name}_PORT and {name}_USE_HTTPS are deprecated: put scheme and port into {name}_URL "
@@ -301,8 +252,8 @@ def _backend_endpoint(
             default_https=default_https,
             http_port=http_port,
             https_port=https_port,
-            legacy_port=int(legacy_port) if legacy_port.isdigit() else None,
-            legacy_https=legacy_https.lower() in {"1", "true", "yes", "on"} if legacy_https else None,
+            legacy_port=int(legacy_port) if legacy_port.isascii() and legacy_port.isdecimal() else None,
+            legacy_https=_legacy_https_flag(name, legacy_https),
         )
     except ValueError as e:
         _fail_clean(f"{name}_URL {raw!r} is invalid: {e}")
@@ -313,8 +264,8 @@ INFLUXDB_URL = _INFLUXDB_ENDPOINT.host
 INFLUXDB_PORT = _INFLUXDB_ENDPOINT.port
 INFLUXDB_USE_HTTPS = _INFLUXDB_ENDPOINT.https
 INFLUXDB_VALIDATE_CERTIFICATE = _get_bool_env("INFLUXDB_VALIDATE_CERTIFICATE", True)
-INFLUXDB_ORGANIZATION = os.getenv("INFLUXDB_ORGANIZATION", "myOrg").strip()
-INFLUXDB_BUCKET = os.getenv("INFLUXDB_BUCKET", "crowdsec").strip()
+INFLUXDB_ORGANIZATION = os.getenv("INFLUXDB_ORGANIZATION", "").strip() or "myOrg"
+INFLUXDB_BUCKET = os.getenv("INFLUXDB_BUCKET", "").strip() or "crowdsec"
 INFLUXDB_TOKEN = os.getenv("INFLUXDB_TOKEN", "")
 if METRICS_BACKEND == "influxdb2" and not INFLUXDB_TOKEN:
     _fail_clean("METRICS_BACKEND=influxdb2 requires INFLUXDB_TOKEN")
@@ -331,10 +282,13 @@ QUESTDB_PASSWORD = os.getenv("QUESTDB_PASSWORD", "")
 
 # Total retention, set as TTL on the QuestDB table (and on the rollup view when
 # downsampling is on) after each write. Default 365d; "0" lifts the TTLs.
-_QUESTDB_TTL_RAW = os.getenv("QUESTDB_TTL", "365d")
+_QUESTDB_TTL_RAW = os.getenv("QUESTDB_TTL", "").strip() or "365d"
 try:
     QUESTDB_TTL = parse_ttl(_QUESTDB_TTL_RAW)
     QUESTDB_TTL_DAYS = ttl_days(_QUESTDB_TTL_RAW)
+    # Retention is applied in whole days; a shorter TTL would silently lift it.
+    if QUESTDB_TTL is not None and not QUESTDB_TTL_DAYS:
+        _fail_clean(f"QUESTDB_TTL must be 0 or at least 1d, got {_QUESTDB_TTL_RAW!r}")
 except ValueError as _e:
     _fail_clean(str(_e))
 
@@ -350,16 +304,11 @@ DB_RETENTION_DAYS = retention_days(
 # QuestDB downsampling: same profiles as crowdsec-metrics-exporter. A profile
 # keeps full-resolution rows for a short window and the long-term history in a
 # materialized rollup view, which then carries QUESTDB_TTL.
-QUESTDB_DOWNSAMPLING_PROFILES: dict[str, DownsamplingProfile] = {
-    "low": DownsamplingProfile(raw_retention_days=90, rollup_interval="1h"),
-    "medium": DownsamplingProfile(raw_retention_days=30, rollup_interval="1h"),
-    "high": DownsamplingProfile(raw_retention_days=7, rollup_interval="6h"),
+QUESTDB_DOWNSAMPLING_PROFILES: dict[str, tuple[int, str]] = {
+    "low": (90, "1h"),
+    "medium": (30, "1h"),
+    "high": (7, "6h"),
 }
-# Bumping this changes the rollup view name, so a definition change is additive.
-QUESTDB_DOWNSAMPLING_SCHEMA_VERSION = 1
-QUESTDB_DOWNSAMPLING_STATE_TABLE = "_crowdsec_downsampling"
-QUESTDB_DOWNSAMPLING_DISABLED_PROFILE = "disabled"
-
 QUESTDB_DOWNSAMPLING = os.getenv("QUESTDB_DOWNSAMPLING", "").strip().lower()
 if QUESTDB_DOWNSAMPLING and QUESTDB_DOWNSAMPLING not in QUESTDB_DOWNSAMPLING_PROFILES:
     _fail_clean(
@@ -371,6 +320,8 @@ for _name, _secret in (
     ("INFLUXDB_TOKEN", INFLUXDB_TOKEN),
     ("QUESTDB_TOKEN", QUESTDB_TOKEN),
     ("QUESTDB_PASSWORD", QUESTDB_PASSWORD),
+    ("SMTP_USERNAME", SMTP_USERNAME),
+    ("QUESTDB_USERNAME", QUESTDB_USERNAME),
 ):
     _reject_control_chars(_name, _secret)
 

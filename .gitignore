@@ -29,6 +29,7 @@ coverage.xml
 *.sqlite3
 *.log
 *-workspace
+*.zip
 
 # App-specific local state
 settings.env
@@ -40,6 +41,7 @@ BUILD_INFO
 site/
 # Locally built gillbates wheels (setup.conf)
 /wheels/
+/wheels-*/
 docs/license.md
 
 # Local agent tooling state
@@ -56,3 +58,14 @@ docs/license.md
 .DS_Store
 Thumbs.db
 *.backup
+
+# Build and release artifacts: wheels, checksums, image digests and scan reports
+*.whl
+SHA256SUMS
+/wheel-artifact/
+/digests/
+/trivy-*.json
+/trivy-*.status
+/trivy-*.log
+*.tar
+*.so

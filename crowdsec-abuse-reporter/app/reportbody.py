@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/app/reportbody.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 # Human-readable mail body and X-ARF v4.2.0 JSON rendering, with secret redaction of context.
@@ -36,6 +37,8 @@ _SENSITIVE_CONTEXT_EXACT: frozenset[str] = frozenset(
         "secret",
         "token",
         "session",
+        "session_id",
+        "jwt",
         "csrf",
         "api_key",
     }
@@ -96,7 +99,11 @@ def _redact_query(query: str) -> str:
 
 def _redact_uri(value: str) -> str:
     """Redact sensitive query parameters and URL userinfo while keeping the URI readable."""
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        # Unparseable (e.g. unbalanced IPv6 bracket): drop query and userinfo wholesale.
+        return re.sub(r"//[^/?#]*@", "//[REDACTED]@", value.partition("#")[0].partition("?")[0])
     netloc = parts.netloc
     if "@" in netloc:
         netloc = "[REDACTED]@" + netloc.rpartition("@")[2]
@@ -191,21 +198,21 @@ def _extract_report_ip(alert: dict[str, Any]) -> str:
         if _is_present(value) and str(source.get("scope", "")).lower() == "ip":
             return str(value)
 
-    top_value = _single_host(alert.get("value"))
+    top_value = single_host_ip(alert.get("value"))
     if top_value:
         return top_value
 
     for decision in alert.get("decisions") or []:
         if not isinstance(decision, dict):
             continue
-        decision_value = _single_host(decision.get("value"))
+        decision_value = single_host_ip(decision.get("value"))
         if decision_value:
             return decision_value
 
     return "unknown"
 
 
-def _single_host(value: Any) -> str | None:
+def single_host_ip(value: Any) -> str | None:
     """Return the address when value denotes exactly one host, else None.
 
     A range (e.g. "1.2.3.0/24") must never be reduced to its network address
@@ -745,7 +752,8 @@ def _limit_value(value: Any) -> Any:
 # A folded header (obs-fold) continues on indented lines; a continuation that
 # itself starts with "Name:" is a separate header and is judged on its own.
 _HEADER_LINE_RE = re.compile(
-    r"^([ \t]*)([A-Za-z][\w.-]*)([ \t]*:[ \t]*)(.+(?:\n[ \t]+(?![A-Za-z][\w.-]*[ \t]*:).*)*)$",
+    r"^([ \t]*)([A-Za-z][\w.-]*)([ \t]*:[ \t]*)"
+    r"((?:.+(?:\n[ \t]+(?![A-Za-z][\w.-]*[ \t]*:).*)*)|(?:\n[ \t]+(?![A-Za-z][\w.-]*[ \t]*:).*)+)$",
     re.MULTILINE,
 )
 
@@ -812,7 +820,7 @@ def _combine_context_sources(context_data: dict[str, Any], alert: dict[str, Any]
     return {key: _redact_context_value(key, value) for key, value in ordered_result.items()}
 
 
-def _json_safe_parse(value: str, *, key: str = "") -> Any:
+def json_safe_parse(value: str, *, key: str = "") -> Any:
     """Safely parse JSON strings with fallback to original value.
 
     The key is logged on failure instead of the raw value to prevent
@@ -845,7 +853,7 @@ def _extract_meta_context(meta_list: list[dict[str, Any]]) -> dict[str, Any]:
         if not key or value is None:
             continue
 
-        context[str(key)] = _json_safe_parse(value, key=str(key))
+        context[str(key)] = json_safe_parse(value, key=str(key))
 
     return context
 

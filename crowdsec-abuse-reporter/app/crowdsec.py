@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/app/crowdsec.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
@@ -19,8 +20,6 @@ from app.logger. This separation is intentional - API/debug traces vs.
 user-facing logs.
 """
 
-import ipaddress
-import json
 import logging
 import time
 from typing import Any
@@ -42,6 +41,7 @@ from .config import (
     CROWDSEC_LAPI_VALIDATE_CERTIFICATE,
     RUN_INTERVAL_SECONDS,
 )
+from .reportbody import json_safe_parse, single_host_ip
 
 logger = logging.getLogger(__name__)
 
@@ -106,27 +106,6 @@ def _fetch_lapi_alerts() -> list[dict[str, Any]]:
         if enriched.fetched:
             logger.debug(f"Fetched full detail for {enriched.fetched} alert(s)")
         return enriched.alerts
-
-
-def _normalize_ip(value: Any) -> str | None:
-    """Return a canonical single-host IP from a decision value, else None.
-
-    Decision values are untrusted external input and may be a bare IP, a CIDR
-    range ("1.2.3.0/24"), or malformed. Only a single host is a valid report
-    subject: collapsing a range to its network address would attribute the whole
-    range's activity to one address, which is usually a different party than the
-    one actually banned. Ranges therefore yield None and are skipped upstream.
-    Single-host prefixes (/32, /128) are accepted — they denote one address.
-    """
-    if not value:
-        return None
-    try:
-        network = ipaddress.ip_network(str(value).strip(), strict=False)
-    except ValueError:
-        return None
-    if network.num_addresses != 1:
-        return None
-    return str(network.network_address)
 
 
 def get_node_ip() -> str:
@@ -199,15 +178,7 @@ def _parse_meta_data(meta_list: list[dict[str, Any]]) -> dict[str, Any]:
 
             if isinstance(value, str):
                 value = value.strip()
-                if value.startswith(("[", "{")) and value.endswith(("]", "}")):
-                    try:
-                        parsed_value = json.loads(value)
-                        result[key] = parsed_value
-                        continue
-                    except json.JSONDecodeError:
-                        pass
-
-            result[key] = value
+            result[key] = json_safe_parse(value, key=str(key))
 
     return result
 
@@ -326,21 +297,31 @@ def get_crowdsec_decisions(*, quiet: bool = False) -> list[dict[str, Any]]:
             decision = ban.copy()
             # The report body shows only this ban / this IP.
             decision["decisions"] = [ban]
-            decision.setdefault("scenario", alert.get("scenario", "unknown"))
-            decision.setdefault("origin", "crowdsec")
+            # LAPI JSON nulls and empty strings count as missing, which setdefault would keep.
+            if not decision.get("scenario"):
+                decision["scenario"] = alert.get("scenario") or "unknown"
+            if not decision.get("origin"):
+                decision["origin"] = "crowdsec"
 
             # Anchor the source on THIS ban's IP. Using the alert-level source
             # for every ban would mislabel each report with the alert's
             # representative IP in a multi-IP alert.
             ban_source = source.copy() if isinstance(source, dict) else {}
             ban_value = ban.get("value")
-            ban_ip = _normalize_ip(ban_value)
+            ban_ip = single_host_ip(ban_value)
             if ban_ip:
-                decision.setdefault("value", ban_value)
-                decision.setdefault("scope", ban.get("scope") or "Ip")
+                if ban_ip != single_host_ip(source_ip):
+                    # Alert-wide origin data describes the alert source, not this other banned address.
+                    for field in ("as_number", "as_name", "cn", "country", "range"):
+                        ban_source.pop(field, None)
+                if not decision.get("value"):
+                    decision["value"] = ban_value
+                if not decision.get("scope"):
+                    decision["scope"] = "Ip"
                 ban_source["value"] = ban_value
                 ban_source["ip"] = ban_ip
-                ban_source.setdefault("scope", ban.get("scope") or "Ip")
+                if not ban_source.get("scope"):
+                    ban_source["scope"] = ban.get("scope") or "Ip"
             else:
                 # No single-host ban value (malformed, or a Range like
                 # 1.2.3.0/24) — fall back to the alert-level source IP, which is
@@ -350,10 +331,10 @@ def get_crowdsec_decisions(*, quiet: bool = False) -> list[dict[str, Any]]:
                 decision.pop("value", None)
                 decision.pop("scope", None)
                 ban_source.pop("value", None)
-                normalized_source_ip = _normalize_ip(source_ip)
+                ban_source.pop("ip", None)
+                normalized_source_ip = single_host_ip(source_ip)
                 if normalized_source_ip:
-                    if not ban_source.get("ip"):
-                        ban_source["ip"] = normalized_source_ip
+                    ban_source["ip"] = normalized_source_ip
                     ban_source["value"] = normalized_source_ip
                     if not ban_source.get("scope"):
                         ban_source["scope"] = "Ip"

@@ -1,3 +1,14 @@
+## [1.2.0] - 2026-12-21
+
+- `Changed` **Breaking:** Export the settings as environment variables before starting the reporter directly. `SETTINGS_PATH` is removed. Docker Compose still loads `settings.env`.
+- `Changed` QuestDB downsampling creates new rollup views from the available raw data. Existing views remain available under their old names.
+- `Changed` A CrowdSec LAPI that rejects the token with 401 or 403 while alert details are fetched now stops the fetch with the authentication hint instead of silently continuing with the summary alert.
+- `Changed` A SMTP server certificate that fails verification is reported at once and not retried. A temporary DNS failure or an unreachable network is retried.
+
+<details markdown="1">
+<summary>Previous versions...</summary>
+
+
 ## [1.1.0] - 2026-12-17
 
 - `New` `AUTOWHITELIST` (on by default) whitelists the ASN of the host's own public IP and re-checks it at an interval derived from the run interval, so the host never reports itself.
@@ -15,9 +26,6 @@
 - `Fix` Reports of different alerts with the same tags and time no longer overwrite each other in InfluxDB and QuestDB.
 - `Fix` `local_api_credentials.yaml` is read correctly when it contains nested `url`, `login` or `password` keys or quoted values, and a blank LAPI URL is rejected.
 - `Security` Credentials embedded in a URL (`https://user:secret@host/path`) in report fields are masked in the mail text and the X-ARF evidence.
-
-<details markdown="1">
-<summary>Previous versions...</summary>
 
 ## [1.0.3] - 2026-11-20
 

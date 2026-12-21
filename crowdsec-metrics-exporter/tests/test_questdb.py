@@ -2,6 +2,7 @@
 #
 # crowdsec-metrics-exporter/tests/test_questdb.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 # QuestDB dedup gate, TTL handling and exit codes, against an in-memory fake of the /exec and /write endpoints.
@@ -24,6 +25,18 @@ def _quoted(sql: str) -> list[str]:
     return re.findall(r'"([^"]+)"', sql)
 
 
+def _retention_row(sql: str) -> list:
+    values = sql.split("VALUES (now(), ", 1)[1].removesuffix(")").split(", ")
+    _, name, _, ttl, object_id, status, views = values
+    return [
+        name.strip("'"),
+        None if ttl == "NULL" else int(ttl),
+        None if object_id == "NULL" else int(object_id),
+        status.strip("'") or None,
+        views.strip("'") or None,
+    ]
+
+
 class FakeQuestDB:
     """Just enough of QuestDB's /exec metadata and /write to exercise the gate."""
 
@@ -37,7 +50,8 @@ class FakeQuestDB:
         self.ignore_alter: set[str] = set()  # tables owned by someone else: ALTER has no effect
         self.alter_lag = 0  # tables() reports dedup=false for this many reads after an ALTER
         self.views: list[list] = []
-        self.state_rows: list[list] = []  # rows served for the downsampling state lookup
+        self.ttls: dict[str, int] = {}
+        self.retention_rows: dict[str, list] = {}
         self.on_write = None  # called after each /write, to model the async refresh
         self.empty_show_create = False
         self.sleeps: list[float] = []  # recorded instead of sleeping
@@ -95,6 +109,17 @@ class FakeQuestDB:
                 table.update(dedup=True, keys=names[1:], mode="UPSERT", lag=self.alter_lag)
         elif sql == "SELECT build()":
             return [] if self.build_info is None else [[self.build_info]]
+        elif "SELECT ttlValue, ttlUnit, id" in sql:
+            name = re.search(r"table_name = '([^']+)'", sql).group(1)
+            return [[self.ttls.get(name, 0), "DAY", 1]]
+        elif " SET TTL " in sql:
+            self.ttls[names[0]] = int(sql.split(" SET TTL ", 1)[1].split(maxsplit=1)[0])
+        elif sql.startswith('INSERT INTO "_crowdsec_exporter_retention"'):
+            row = _retention_row(sql)
+            self.retention_rows[row[0]] = row[1:]
+        elif "LATEST ON timestamp PARTITION BY object" in sql:
+            name = re.search(r"object = '([^']+)'", sql).group(1)
+            return [self.retention_rows[name]] if name in self.retention_rows else []
         elif "FROM tables()" in sql:
             table = self.tables.get(re.search(r"table_name = '([^']+)'", sql).group(1))
             if table is None:
@@ -108,12 +133,12 @@ class FakeQuestDB:
         elif "FROM table_columns" in sql:
             # The rollup is only created when the base table carries every column of its spec;
             # the view itself exposes the dimensions and the aggregate aliases.
-            rollup = main.ALERT_ROLLUP
+            rollup = questdb.alert_rollup(ALERT_TABLE, "1h")
             if "_rollup_" in sql:
                 columns = ("timestamp", *rollup.dimensions, *(alias for alias, _fn, _col in rollup.aggregates))
             else:
                 columns = ("timestamp", *rollup.dimensions, *(col for _a, _fn, col in rollup.aggregates if col))
-            return [[key] for key in columns]
+            return [[key, "SYMBOL" if key in rollup.dimensions else "LONG"] for key in columns]
         elif sql.startswith("SHOW CREATE TABLE"):
             if self.empty_show_create:
                 return []
@@ -123,9 +148,7 @@ class FakeQuestDB:
             # sequencerTxn: the base-table transaction the views report as their latest
             return [[self.views[0][4]]] if self.views else []
         elif "materialized_views()" in sql:
-            return self.views
-        elif "LATEST ON timestamp PARTITION BY table_name" in sql:
-            return self.state_rows
+            return [row[:1] for row in self.views] if sql.startswith("SELECT view_name FROM") else self.views
         return []
 
 
@@ -133,9 +156,20 @@ class FakeQuestDB:
 def db(monkeypatch, isolated_main):
     fake = FakeQuestDB()
 
-    def configure(**settings):
-        client = questdb.build_client(transport=httpx2.MockTransport(fake.handler), sleep=fake.sleep, **settings)
+    def configure(*, downsampling="", ttl_days=365):
+        client = questdb.build_client(transport=httpx2.MockTransport(fake.handler), sleep=fake.sleep)
         monkeypatch.setattr(questdb, "_CLIENT", client)
+        monkeypatch.setattr(questdb, "QUESTDB_DOWNSAMPLING", downsampling)
+        monkeypatch.setattr(questdb, "QUESTDB_TTL_DAYS", ttl_days)
+        monkeypatch.setattr(
+            questdb,
+            "_RETENTION",
+            questdb.RetentionEngine(
+                questdb._execute_retention,
+                state_table="_crowdsec_exporter_retention",
+                wait=lambda seconds: (fake.sleep(seconds), True)[1],
+            ),
+        )
 
     fake.configure = configure
     configure()
@@ -156,7 +190,7 @@ def _run_main(monkeypatch, *, events=None):
 
 
 def _send_alerts(table=ALERT_TABLE, keys=main.ALERT_DEDUP_KEYS):
-    return main._send("payload", table, keys, main.ALERT_ROLLUP)
+    return main._send("payload", table, keys, True)
 
 
 def test_gate_creates_enables_and_verifies_dedup_before_the_first_write(db):
@@ -269,7 +303,7 @@ def test_a_rejected_write_is_not_retried(db):
 
 def test_unready_rollup_keeps_the_full_raw_ttl_and_a_current_one_shortens_it(db):
     db.configure(downsampling="medium")
-    view = "crowdsec_rollup_1h_v1"
+    view = VIEW
     db.views = [[view, ALERT_TABLE, "valid", 5, 9]]
     assert _send_alerts() is main.SendStatus.OK
     raw_ttl = [sql for sql in db.log if sql.startswith(f'ALTER TABLE "{ALERT_TABLE}" SET TTL')]
@@ -287,50 +321,51 @@ def test_failed_rollup_ddl_keeps_full_raw_ttl_and_exits_1(db, monkeypatch):
     db.fail["CREATE MATERIALIZED VIEW"] = [400]
     assert _run_main(monkeypatch) == 1
     assert len(db.writes) == 1
-    assert f'ALTER TABLE "{ALERT_TABLE}" SET TTL 365 DAYS' in db.log
+    assert not _raw_ttl(db)
 
 
 def test_failed_rollup_ttl_keeps_full_raw_ttl_and_exits_1(db, monkeypatch):
     db.configure(downsampling="medium")
-    db.views = [["crowdsec_rollup_1h_v1", ALERT_TABLE, "valid", 9, 9]]
+    db.views = [[VIEW, ALERT_TABLE, "valid", 9, 9]]
     db.fail["ALTER MATERIALIZED VIEW"] = [400]
     assert _run_main(monkeypatch) == 1
     assert len(db.writes) == 1
-    assert f'ALTER TABLE "{ALERT_TABLE}" SET TTL 365 DAYS' in db.log
+    assert not _raw_ttl(db)
 
 
 def _state_inserts(db):
-    return [sql for sql in db.log if sql.startswith('INSERT INTO "_crowdsec_downsampling"')]
+    return [sql for sql in db.log if sql.startswith('INSERT INTO "_crowdsec_exporter_retention"')]
 
 
 def test_state_is_published_only_after_the_raw_ttl_is_in_force(db):
     db.configure(downsampling="medium")
-    db.views = [["crowdsec_rollup_1h_v1", ALERT_TABLE, "valid", 9, 9]]
+    db.views = [[VIEW, ALERT_TABLE, "valid", 9, 9]]
     db.fail[f'ALTER TABLE "{ALERT_TABLE}" SET TTL'] = [400]
     assert _send_alerts() is main.SendStatus.WRITTEN_UNCONFIGURED
-    assert _state_inserts(db) == []
+    assert db.retention_rows.get(ALERT_TABLE) is None
 
     questdb._CLIENT._gate_results.clear()
     assert _send_alerts() is main.SendStatus.OK
-    (insert,) = _state_inserts(db)
-    assert "true, 30," in insert
+    insert = _state_inserts(db)[-1]
+    assert db.retention_rows[ALERT_TABLE][2] == "active"
     ttl_index = db.log.index(f'ALTER TABLE "{ALERT_TABLE}" SET TTL 30 DAYS')
     assert ttl_index < db.log.index(insert)
 
 
 def test_a_refreshing_rollup_publishes_the_full_raw_window_not_an_active_profile(db):
     db.configure(downsampling="medium")
-    db.views = [["crowdsec_rollup_1h_v1", ALERT_TABLE, "valid", 5, 9]]
+    db.views = [[VIEW, ALERT_TABLE, "valid", 5, 9]]
     assert _send_alerts() is main.SendStatus.OK
-    (insert,) = _state_inserts(db)
-    assert "'disabled'" in insert and "false, 365," in insert
+    assert db.retention_rows[ALERT_TABLE][:3] == [365, 1, "pending"]
 
 
 def test_disabled_total_ttl_removes_an_existing_rollup_view_ttl(db):
-    db.configure(downsampling="medium", ttl=None, ttl_days=None)
-    db.views = [["crowdsec_rollup_1h_v1", ALERT_TABLE, "valid", 9, 9]]
+    db.configure(downsampling="medium", ttl_days=None)
+    db.views = [[VIEW, ALERT_TABLE, "valid", 9, 9]]
+    db.ttls[VIEW] = 90
+    db.retention_rows[VIEW] = [90, 1, None, None]
     assert _send_alerts() is main.SendStatus.OK
-    assert 'ALTER MATERIALIZED VIEW "crowdsec_rollup_1h_v1" SET TTL 0 HOURS' in db.log
+    assert f'ALTER MATERIALIZED VIEW "{VIEW}" SET TTL 0 HOURS' in db.log
     assert f'ALTER TABLE "{ALERT_TABLE}" SET TTL 30 DAYS' in db.log
 
 
@@ -443,7 +478,7 @@ def test_influxdb_backend_skips_the_version_check(db, monkeypatch):
     assert db.log == []
 
 
-VIEW = "crowdsec_rollup_1h_v1"
+VIEW = questdb.alert_rollup(ALERT_TABLE, "1h").plan()[0].name
 
 
 def _raw_ttl(db):
@@ -469,13 +504,14 @@ def test_a_refresh_that_catches_up_with_this_runs_own_write_shortens_the_raw_ttl
     assert not any(line.startswith("warning:") for line in db.logs)
 
 
-def test_a_view_behind_the_state_before_the_write_keeps_the_raw_ttl_and_only_informs(db):
+def test_a_view_behind_the_state_before_the_write_keeps_the_raw_ttl_and_only_informs(db, caplog):
+    caplog.set_level("INFO", logger="gillbates_questdb_client.retention")
     db.configure(downsampling="medium")
     db.views = [[VIEW, ALERT_TABLE, "refreshing", 5, 9]]
     db.on_write = lambda: db.views.__setitem__(0, [VIEW, ALERT_TABLE, "refreshing", 5, 10])
     assert _send_alerts() is main.SendStatus.OK
     assert _raw_ttl(db) == [f'ALTER TABLE "{ALERT_TABLE}" SET TTL 365 DAYS']
-    assert any(line.startswith("info:") and "still refreshing" in line for line in db.logs)
+    assert "has not caught up" in caplog.text
     assert not any(line.startswith("warning:") for line in db.logs)
 
 
@@ -487,26 +523,26 @@ def test_a_view_created_in_this_run_is_pending_at_info_level(db):
     assert not any(line.startswith("warning:") for line in db.logs)
 
 
-def test_an_invalid_view_still_warns_and_fails_the_run(db):
+def test_an_invalid_view_still_fails_the_run(db):
     db.configure(downsampling="medium")
     db.views = [[VIEW, ALERT_TABLE, "invalid", 9, 9]]
     assert _send_alerts() is main.SendStatus.WRITTEN_UNCONFIGURED
     assert _raw_ttl(db) == [f'ALTER TABLE "{ALERT_TABLE}" SET TTL 365 DAYS']
-    assert any(line.startswith("warning:") and "invalid" in line for line in db.logs)
+    assert db.retention_rows[ALERT_TABLE][2] == "failed"
 
 
-def test_a_lag_that_persists_over_several_runs_escalates_to_a_warning(db):
+def test_a_lag_that_persists_over_several_runs_escalates_to_a_warning(db, caplog):
     db.configure(downsampling="medium")
     db.views = [[VIEW, ALERT_TABLE, "refreshing", 5, 9]]
     for _ in range(PENDING_WARN_AFTER):
         db.logs.clear()
         assert _send_alerts() is main.SendStatus.OK
-    assert any(line.startswith("warning:") and "consecutive runs" in line for line in db.logs)
+    assert "consecutive runs" in caplog.text
 
 
 def test_the_state_row_is_not_reinserted_when_quest_db_returns_null_for_empty_symbols(db):
-    db.configure(downsampling="medium", ttl=None, ttl_days=None)
+    db.configure(downsampling="medium", ttl_days=None)
     db.views = [[VIEW, ALERT_TABLE, "valid", 5, 9]]  # unready: published as disabled with empty strings
-    db.state_rows = [["disabled", 1, False, 0, None, None, None]]
+    db.retention_rows[ALERT_TABLE] = [None, None, "pending", VIEW]
     assert _send_alerts() is main.SendStatus.OK
     assert _state_inserts(db) == []

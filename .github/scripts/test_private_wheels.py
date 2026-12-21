@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+#
+# .github/scripts/test_private_wheels.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+#
+
+"""Contracts of this repository around the shared private_wheels.py: pins, locks and per-tool staging."""
+
+import re
+import tempfile
+import unittest
+from pathlib import Path
+
+import private_wheels
+import stage_wheels
+
+ROOT = Path(__file__).resolve().parents[2]
+TOOLS = ("crowdsec-abuse-reporter", "crowdsec-metrics-exporter")
+DOCKERFILES = [ROOT / ".github/docker/Dockerfile.wheels", *(ROOT / tool / "docker/Dockerfile" for tool in TOOLS)]
+
+
+def pins(name: str) -> set[str]:
+    return {m[1] for path in DOCKERFILES if (m := re.search(rf"^ARG {name}=(\S+)$", path.read_text(), re.MULTILINE))}
+
+
+class RepositoryPinsTest(unittest.TestCase):
+    def test_builder_and_both_runtime_images_share_one_python_base(self):
+        self.assertEqual(len(pins("PYTHON_IMAGE")), 1)
+        self.assertTrue(all("@sha256:" in pin for pin in pins("PYTHON_IMAGE")))
+        self.assertEqual(sum(1 for path in DOCKERFILES if "ARG PYTHON_IMAGE=" in path.read_text()), len(DOCKERFILES))
+
+    def test_both_runtime_images_share_one_uv_image(self):
+        self.assertEqual(len(pins("UV_IMAGE")), 1)
+
+    def test_locks_agree_with_each_other_and_with_their_manifests(self):
+        locks = [ROOT / tool / "uv.lock" for tool in TOOLS]
+        self.assertTrue(private_wheels.expected_distributions(locks, "gillbates-"))
+        for tool in TOOLS:
+            private_wheels.requirements(ROOT / tool / "uv.lock", ROOT / tool / "pyproject.toml", "gillbates-")
+
+
+class StageWheelsTest(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory(prefix="stage-wheels-test-")
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+        self.artifact = self.root / "artifact"
+        (self.artifact / "wheels").mkdir(parents=True)
+        self.lock = ROOT / TOOLS[1] / "uv.lock"
+        for line in private_wheels.expected_distributions([ROOT / tool / "uv.lock" for tool in TOOLS], "gillbates-"):
+            name, _, version = line.partition("==")
+            self.wheel(name, version)
+
+    def wheel(self, name: str, version: str, tag: str = "cp314-cp314-linux_x86_64") -> Path:
+        path = self.artifact / "wheels" / f"{name.replace('-', '_')}-{version}-{tag}.whl"
+        path.write_bytes(b"wheel")
+        return path
+
+    def expected_names(self) -> set[str]:
+        return {
+            f"{name.replace('-', '_')}-{version}"
+            for name, _, version in (
+                line.partition("==") for line in private_wheels.expected_distributions(self.lock, "gillbates-")
+            )
+        }
+
+    def test_selects_exactly_the_wheels_of_the_tool(self):
+        names = stage_wheels.stage(self.artifact, self.root / "out", self.lock)
+
+        self.assertEqual({"-".join(n.split("-")[:2]) for n in names}, self.expected_names())
+        self.assertEqual({p.name for p in (self.root / "out").iterdir()}, set(names))
+        self.assertLess(len(names), len(list((self.artifact / "wheels").iterdir())))
+
+    def test_a_missing_wheel_fails(self):
+        next(iter(sorted((self.artifact / "wheels").glob("gillbates_logging-*")))).unlink()
+
+        with self.assertRaisesRegex(ValueError, "gillbates-logging==.* matches 0 wheels"):
+            stage_wheels.stage(self.artifact, self.root / "out", self.lock)
+
+    def test_an_ambiguous_wheel_fails(self):
+        self.wheel(
+            "gillbates-logging",
+            private_wheels.expected_distributions(self.lock, "gillbates-")[2].split("==")[1],
+            "py3-none-any",
+        )
+
+        with self.assertRaisesRegex(ValueError, "matches 2 wheels"):
+            stage_wheels.stage(self.artifact, self.root / "out", self.lock)
+
+    def test_an_existing_output_directory_fails(self):
+        (self.root / "out").mkdir()
+
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            stage_wheels.stage(self.artifact, self.root / "out", self.lock)
+
+
+if __name__ == "__main__":
+    unittest.main()

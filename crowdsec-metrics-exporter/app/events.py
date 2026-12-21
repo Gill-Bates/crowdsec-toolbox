@@ -2,6 +2,7 @@
 #
 # crowdsec-metrics-exporter/app/events.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
@@ -38,14 +39,8 @@ from .logger import print_warning
 # `DEDUP ENABLE UPSERT KEYS`; the designated timestamp must come first.
 DEDUP_KEYS = ("timestamp", "host", "alert_id", "event_seq")
 
-# This table gets no downsampling rollup (`ROLLUP = None`, see
-# `app.questdb.RollupSpec`). QuestDB requires the non-aggregate columns of a
-# materialized view to be a subset of the base table's DEDUP keys, and those
-# keys are the per-event identity above — grouping a rollup by them would
-# collapse nothing. The events table therefore keeps full resolution for the
-# whole QUESTDB_TTL window; shorten QUESTDB_TTL or EVENTS_SINCE if that is too
-# much data.
-ROLLUP = None
+# No rollup for this table: view dimensions must be a subset of DEDUP_KEYS, the per-event identity above.
+# It keeps full resolution for the whole QUESTDB_TTL window.
 
 # Meta keys promoted to tags (SYMBOL columns in QuestDB). Everything CrowdSec
 # also puts into the alert row — ASNNumber, ASNOrg, IsoCode, SourceRange — is
@@ -146,8 +141,9 @@ def build_event_lines(
 
     Returns:
         (lines, skipped): one line per event, and the number of records left
-        out: events without a usable timestamp and alerts with a missing or
-        invalid id (each logged). A non-zero count makes the run fail.
+        out: events without a usable timestamp, with a malformed event dict, a
+        non-text scenario, non-list events or meta, or a value that cannot be
+        escaped, and alerts with a missing or invalid id (each logged). A non-zero count makes the run fail.
     """
     lines: list[str] = []
     skipped = 0

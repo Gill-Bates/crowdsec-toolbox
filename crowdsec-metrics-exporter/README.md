@@ -50,8 +50,7 @@ python3.14 -m venv /opt/jobs/crowdsec_influx && source /opt/jobs/crowdsec_influx
 # shared gillbates-* packages (private repo, needs git and read access) and the default group (pip >= 25.1)
 python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > /tmp/requirements.txt
 pip install -r /tmp/requirements.txt --group pyproject.toml:default && rm /tmp/requirements.txt
-cp docker/settings.env.example settings.env
-# edit settings.env: CrowdSec LAPI credentials, InfluxDB or QuestDB connection
+# Export the CrowdSec LAPI and metrics backend settings before running the exporter.
 python main.py
 ```
 

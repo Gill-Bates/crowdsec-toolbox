@@ -21,7 +21,7 @@ changing anything here.
 |------|-------------|
 | `main.py` | Entry point and whole orchestration: warn on insecure transport, fetch, map, verify dedup, send, declare TTL/downsampling, log a one-line result |
 | `settings.env` | Runtime configuration — gitignored, never commit; `INFLUXDB_TOKEN` is stored in plaintext |
-| `docker/settings.env.example` | The only tracked configuration template; a direct host run copies it to `settings.env` in the project root |
+| `docker/settings.env.example` | The only tracked configuration template; a direct host run copies it to `settings.env` in the project root and exports its values into the environment (`app.config` reads only the process environment) |
 | `README.md` | Landing page: highlights, quick start, links to the full documentation (configuration and known limitations live in `docs/metrics-exporter/`) |
 
 ## Subdirectories
@@ -58,9 +58,7 @@ changing anything here.
   or `questdb`; any other value aborts at config import) and calls `warn_insecure_transport()` for
   `influxdb2`: plain HTTP or `INFLUXDB_VALIDATE_CERTIFICATE=false` only warns,
   there is no third-party TLS check and no prompt.
-- **Importing `app.config` has side effects.** It calls its own stdlib
-  `load_settings_env(..., override=True)` at import time. It reads `settings.env` into module-level
-  constants, including `INFLUXDB_TOKEN` in plaintext.
+- `app.config` reads and validates the process environment at import time.
 - The production venv (root `setup.conf`) deviates from its sibling: it lives at
   `/opt/jobs/crowdsec_influx` and is activated via `bin/activate`, not
   `.venv/bin/activate`. `setup.conf` holds no cron entry; the schedule shown in
@@ -101,9 +99,8 @@ local smoke test; do not add tests that need the network.
   column used as a key must be a **tag**, not a field.
 - Optional QuestDB downsampling (`QUESTDB_DOWNSAMPLING=low|medium|high`) keeps
   the alert table's raw window short and the long-term history in a
-  materialized rollup view. The rollup definitions sit next to the dedup keys
-  (`main.ALERT_ROLLUP`, `app.events.ROLLUP`); the events table has none on
-  purpose (see `app/AGENTS.md`). `apply_questdb_retention()` verifies the rollup, sets
+  materialized rollup view declared by `app.questdb.alert_rollup`. The events
+  table has no rollup (see `app/AGENTS.md`). `apply_questdb_retention()` verifies the rollup, sets
   the raw TTL and only then publishes the state. Both tools take these gates from the
   external `gillbates-questdb-client` package.
 - QuestDB 10 or newer is required (the package's minimum major); there is no fallback for
@@ -143,7 +140,8 @@ anything on it; the real abuse-contact resolution lives in `crowdsec-abuse-repor
 - `gillbates-influxdb-client` — InfluxDB 2.x write client (hardened TLS context, batching, status classification, escaping), pinned the same way
 - `gillbates-logging` — logging core, git URL pinned by tag in `[project].dependencies` (private repository)
 - `gillbates-questdb-client` — QuestDB client (writes, `/exec`, dedup gate, TTL, rollup retention), pinned the same way
+- `gillbates-github-release-checker` — release lookup for the startup banner notice (`app/version.py`), pinned the same way
 - `gillbates-shutdown-handler` — SIGINT/SIGTERM handling in `main.py`, pinned the same way
-- `settings.env` loading (`config.py`) uses only the stdlib; coloured console output (`logger.py`) comes from the external `gillbates-logging` package — no `python-dotenv` or `colorama` dependency
+- Coloured console output (`logger.py`) comes from `gillbates-logging`.
 
 <!-- MANUAL: Any manually added notes below this line are preserved on regeneration -->

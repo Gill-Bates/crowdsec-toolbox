@@ -12,7 +12,7 @@ is recorded in SQLite so a ban is reported **at most once**.
 
 It can optionally export report outcomes to InfluxDB or QuestDB while SQLite
 retains the at-most-once control data and spools not-yet-acknowledged metrics
-points in `metrics_outbox`, so an unreachable backend defers points instead of
+points in the separate file `metrics-outbox.db` (`app/outbox.py`), so an unreachable backend defers points instead of
 losing them.
 
 ## Key Files
@@ -124,7 +124,10 @@ the database history when migrating to avoid sending reports twice.
 - `gillbates-geoip` (brings `geoip2` / `maxminddb`) — GeoLite2 City and ASN download and enrichment
 - `gillbates-smtp-client` — report delivery (SMTP transport, retry policy, MIME skeleton)
 - `gillbates-influxdb-client`, `gillbates-questdb-client` — InfluxDB 2.x and QuestDB writes, QuestDB gates, TTL and rollup retention
+- `gillbates-sqlite-toolkit` — SQLite connection policy (private file, WAL) for `app/database.py`
+- `gillbates-tsdb-sqlite` — durable record queue behind `app/outbox.py`; **not yet declared** in `pyproject.toml`/`uv.lock` (needs a tagged release, see the task report `.agents/tasks/crowdsec-review-v1.1.1/report.md`, B-F1)
+- `gillbates-github-release-checker` — release lookup for the startup banner notice (`app/version.py`)
 - `gillbates-logging` — logging core and startup banner; `gillbates-shutdown-handler` — SIGINT/SIGTERM handling
-- stdlib `sqlite3` — storage; `settings.env` is loaded by a small stdlib parser in `config.py` (no third-party dependency)
+- stdlib `sqlite3` — storage
 
 <!-- MANUAL: Any manually added notes below this line are preserved on regeneration -->

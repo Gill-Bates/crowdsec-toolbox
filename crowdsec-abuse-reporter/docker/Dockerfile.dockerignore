@@ -4,14 +4,13 @@
 # so secrets (settings.env), databases, tests and the other tool never reach the
 # build context.
 #
-# The manifest entry must name this tool's own pyproject.toml. It used to be the
-# repo-root one; after the split to per-tool manifests a stale `!pyproject.toml`
-# left the file outside the context and the build failed on the bind-mount in
-# the pip layer with "not found".
+# The manifest entry must name this tool's own pyproject.toml: a bare `!pyproject.toml`
+# leaves the file outside the context and the bind-mount in the pip layer fails.
 *
 !crowdsec-abuse-reporter/pyproject.toml
-!.github/scripts/private_requirements.py
-!crowdsec-abuse-reporter/app/
+!crowdsec-abuse-reporter/uv.lock
+!.github/scripts/private_wheels.py
+!crowdsec-abuse-reporter/app/**/*.py
 !crowdsec-abuse-reporter/run.py
 !crowdsec-abuse-reporter/docker/entrypoint.sh
 **/__pycache__/

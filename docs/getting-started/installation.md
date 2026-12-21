@@ -29,12 +29,12 @@ pip install -r /tmp/abuse-reporter-requirements.txt \
 rm /tmp/abuse-reporter-requirements.txt
 ```
 
-Configure and run it from the project directory:
+Export the settings for the tool before running it. Use the configuration
+reference for the [reporter](../abuse-reporter/configuration.md) or the
+[exporter](../metrics-exporter/configuration.md).
 
 ```bash
 cd /opt/crowdsec-toolbox/crowdsec-abuse-reporter
-cp docker/settings.env.example settings.env
-# edit settings.env
 python run.py
 ```
 
@@ -46,13 +46,6 @@ database defaults to `data/abuse_alerts.db` inside the project directory.
     Deleting it or starting from an empty one re-reports every ban CrowdSec
     still has a decision for. See [Delivery Guarantees](../abuse-reporter/delivery.md).
 
-### Alternative configuration files
-
-`SETTINGS_PATH` points at an env file other than the default
-`<project root>/settings.env` — for example one of the gitignored
-`settings-*.env` site profiles. The file is loaded with `override=False`, so an
-existing environment variable wins over the file.
-
 ## crowdsec-metrics-exporter
 
 ```bash
@@ -63,14 +56,9 @@ pip install --upgrade pip
 python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > /tmp/metrics-exporter-requirements.txt
 pip install -r /tmp/metrics-exporter-requirements.txt --group pyproject.toml:default
 rm /tmp/metrics-exporter-requirements.txt
-cp docker/settings.env.example settings.env
-# edit settings.env with your CrowdSec and InfluxDB/QuestDB details
+# Export the exporter settings here before running the tool.
 python main.py
 ```
-
-!!! warning "Settings precedence differs between the tools"
-    For the metrics exporter, a value in `settings.env` wins over an existing
-    environment variable. The abuse reporter does the opposite: the environment wins.
 
 ## Scheduling a host run
 
@@ -96,7 +84,7 @@ the container health checks able to detect a broken run.
 | Code | crowdsec-abuse-reporter | crowdsec-metrics-exporter |
 |---|---|---|
 | `0` | Normal run; per-report DNS or send failures still exit 0 | Success, including "nothing new to export" |
-| `1` | Hard failure: config, GeoIP cold start, DB init, LAPI fetch, database error | LAPI fetch, backend write, QuestDB version (older than 10), dedup gate or TTL failed |
+| `1` | Hard failure: configuration, GeoIP cold start, database initialization or persistence, LAPI fetch, or metrics failure (including an outbox/backend failure or saturation) | LAPI fetch, backend write, QuestDB version/deduplication/TTL check, incomplete alert or event data, invalid record IDs or timestamps, or invalid timeout configuration |
 | `130` | Interrupted | — |
 
 ## Next steps

@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/docker/entrypoint.sh
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 set -euo pipefail
@@ -139,6 +140,12 @@ check_data_writable() {
 }
 check_data_writable
 
+# The sqlite toolkit's strict path policy refuses a database readable by group or
+# others; an existing file may still have mode 0644.
+if [ -f "$ABUSE_DB_PATH" ] && [ ! -L "$ABUSE_DB_PATH" ]; then
+    chmod 0600 "$ABUSE_DB_PATH" || log WARNING entrypoint "could not set mode 0600 on $ABUSE_DB_PATH; the database may be refused"
+fi
+
 # Track child PIDs so a container stop signal (TERM/INT) reaches the main run,
 # both helper loops, and any in-progress sleep — otherwise the foreground job
 # keeps running until Docker's stop timeout escalates to SIGKILL, which can
@@ -186,7 +193,9 @@ _terminate_children() {
     # A second stop signal must not re-enter while children are being reaped.
     trap '' TERM INT
     local pid
-    for pid in "${_MAIN_PID}" "${_SLEEP_PID}" "${_HELPER_PIDS[@]}"; do
+    # `jobs -p` also covers a helper forked but not yet registered when the signal arrived;
+    # `wait` below would otherwise block on its endless loop.
+    for pid in "${_MAIN_PID}" "${_SLEEP_PID}" "${_HELPER_PIDS[@]}" $(jobs -p); do
         if [ -n "${pid}" ]; then
             kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
         fi
@@ -334,8 +343,11 @@ fi
 # Format: "<main> <LAPI> <metrics>" seconds, metrics 0 when the backend is off.
 main_max=$(( interval_s + max_jitter + 7200 ))
 api_max=$(( API_HEARTBEAT_SECONDS + 400 ))
+# Same normalization as app.config: trimmed, lowercase, empty means none.
+METRICS_BACKEND_NORM=$(printf %s "${METRICS_BACKEND:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+: "${METRICS_BACKEND_NORM:=none}"
 metrics_max=0
-if [ -n "${METRICS_BACKEND:-}" ] && [ "${METRICS_BACKEND}" != "none" ]; then
+if [ "${METRICS_BACKEND_NORM}" != "none" ]; then
     metrics_max=$(( 10 * METRICS_SNAPSHOT_SECONDS + 300 ))
 fi
 # Atomic replace: the HEALTHCHECK must never read a half-written file.
@@ -374,7 +386,7 @@ metrics_loop() {
         sleep "${interval}"
     done
 }
-if [ -n "${METRICS_BACKEND:-}" ] && [ "${METRICS_BACKEND}" != "none" ]; then
+if [ "${METRICS_BACKEND_NORM}" != "none" ]; then
     metrics_loop &
     _register_helper "metrics" "$!" "${METRICS_PID_FILE}"
 fi

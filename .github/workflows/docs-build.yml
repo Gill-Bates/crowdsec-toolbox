@@ -1,7 +1,6 @@
 #
 # .github/workflows/docs-build.yml
 # Purpose: build the Zensical site, scan its pinned dependencies, deploy to GitHub Pages.
-#   A failed weekly scheduled run opens or updates one tracking issue.
 # Related: ci.yml (PR gate), release.yml (a successful release rebuilds the site).
 # The docs toolchain is the PEP 735 `default` group in docs/pyproject.toml (pip >= 25.1);
 # there is no root manifest, the docs site is one component with its own.
@@ -21,7 +20,6 @@ on:
       - '.github/scripts/ci_job_setup.py'
       - '.github/scripts/ci_output.py'
       - '.github/scripts/trivy_report.py'
-      - '.github/scripts/failure_issue.py'
       - '.trivyignore'
       - '.github/workflows/docs-build.yml'
   pull_request:
@@ -34,7 +32,6 @@ on:
       - '.github/scripts/ci_job_setup.py'
       - '.github/scripts/ci_output.py'
       - '.github/scripts/trivy_report.py'
-      - '.github/scripts/failure_issue.py'
       - '.trivyignore'
       - '.github/workflows/docs-build.yml'
   workflow_dispatch:
@@ -51,19 +48,13 @@ on:
       - 'Release'
     types:
       - completed
-  schedule:
-    # Weekly re-scan: a new CVE in the docs dependencies would otherwise only surface
-    # when something in the repository happens to change.
-    - cron: '17 4 * * 1'
 
 permissions:
   contents: read
 
-# The weekly scan runs on the default branch like a deployment does, so it gets its
-# own group: sharing one would let a starting scan cancel a running deploy. Only PR
-# runs are cancellable; a deploy already underway is left to finish.
+# Only PR runs are cancellable; a deploy already underway is left to finish.
 concurrency:
-  group: docs-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'scan' || github.ref }}
+  group: docs-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -80,7 +71,7 @@ jobs:
         github.event.workflow_run.head_repository.full_name == github.repository &&
         startsWith(github.event.workflow_run.head_branch, 'v')
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       # No explicit ref: on workflow_run the default checkout is the head of the default
@@ -191,11 +182,11 @@ jobs:
   # The docs group pins only direct dependencies, so the resolved transitive set is only
   # known after an install. The build job freezes it and this job scans that file.
   # Because it needs build, a failed or skipped build (including the workflow_run filter
-  # on build) also skips the scan; deploy and report-failure still see the failure.
+  # on build) also skips the scan; deploy still sees the failure.
   security-scan:
     name: Scan docs dependencies
     needs: [build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       # No explicit ref, for the same reason as in the build job.
@@ -223,24 +214,22 @@ jobs:
         id: trivy
         # Pinned to an immutable commit SHA, see GHSA-69fq-xp46-6x23.
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          # Trivy loads ./.trivyignore by default; the report must stay complete.
+          TRIVY_IGNOREFILE: /dev/null
         with:
-          version: 'latest'
           cache: 'true'
           scan-type: 'fs'
           scan-ref: '${{ runner.temp }}/docs-scan'
           # Dependency vulnerabilities only; secrets in the sources belong to ci.yml.
           scanners: 'vuln'
-          trivyignores: .trivyignore
           format: 'json'
           output: '${{ runner.temp }}/trivy-docs.json'
           # Lists every package, so a clean scan still proves it read the frozen file.
           list-all-pkgs: true
-          exit-code: '1'
-          ignore-unfixed: true
-          severity: 'CRITICAL,HIGH'
           timeout: '5m'
 
-      # The scan step above carries the blocking exit code. This step proves the report
+      # The scan step writes the complete report. This step proves the report
       # names the frozen file with packages: a green scan of nothing is a failure.
       - name: Summarize Trivy report
         if: ${{ !cancelled() && steps.trivy.conclusion != 'skipped' }}
@@ -248,6 +237,7 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/trivy_report.py status "$RUNNER_TEMP/trivy-docs.json" \
             --expect-class lang-pkgs --expect-target requirements.txt \
+            --ignorefile .trivyignore --fail-on-findings \
             --summary-title "Trivy (docs dependencies)" --list 20 >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Trivy report
@@ -273,7 +263,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.deploy)
     # A failing dependency scan blocks the deploy, not just the build.
     needs: [build, security-scan]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     # A deploy that is cancelled midway leaves a half-written site, so it never cancels.
     concurrency:
@@ -303,32 +293,3 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
-
-  # One tracking issue per failure, not one per run. Only this job may write issues.
-  report-failure:
-    name: Report failed scheduled run
-    needs: [build, security-scan]
-    if: ${{ failure() && github.event_name == 'schedule' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read  # checkout of the scripts
-      issues: write
-    steps:
-      - name: Checkout job helper and scripts
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-      # Before the banner: the helper scripts need the requires-python interpreter.
-      - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-        with:
-          python-version: '3.14'
-      - name: Agent banner and job temp directory
-        run: python3 .github/scripts/ci_job_setup.py
-
-      - name: Open or update the tracking issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/failure_issue.py --title "Docs build scan failed"

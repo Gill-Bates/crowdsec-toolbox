@@ -1,12 +1,7 @@
 # Metrics Exporter Configuration
 
-Configuration is read from `settings.env` when present. Environment variables are
-also supported.
-
-!!! warning "Precedence: the file wins"
-    `app.config` loads `settings.env` at import time with `override=True`, so
-    values in the file override an existing environment variable. This is the
-    opposite of the [abuse reporter](../abuse-reporter/configuration.md).
+The exporter reads configuration from its environment. Docker Compose loads the
+values from `settings.env`.
 
 ## CrowdSec LAPI
 
@@ -131,5 +126,4 @@ named once in a startup warning (container) or on every run (direct host run).
 
 !!! danger
     `CROWDSEC_LAPI_PASSWORD`, `INFLUXDB_TOKEN` and the QuestDB credentials are
-    read as plaintext from `settings.env`. The file is gitignored and must never
-    be committed.
+    plaintext values in the Compose `settings.env` file. Keep the file out of Git.

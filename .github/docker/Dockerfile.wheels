@@ -1,14 +1,18 @@
 # syntax=docker/dockerfile:1
-# Builds every gillbates-* wheel the tools declare, once per run and architecture, in the same
-# base image family as the runtime images. Build context is the repository root.
-FROM python:3.14-slim AS build
+# Builds the locked gillbates-* wheels of all tools once per run and architecture on the Python base of
+# the runtime images (test_private_wheels.py keeps the digests equal). Build context is the repository root.
+ARG PYTHON_IMAGE=python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
+FROM ${PYTHON_IMAGE} AS build
+# The one pin of the shared private-package checker (python-libraries .github/scripts); full commit ID.
+ARG SHARED_CHECKER_COMMIT=f4aa6cf3d6728d1c653eb32811fd264cd47c397a
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     build-essential ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
-# The token is a BuildKit secret, scoped by a credential helper to this RUN; the check runs in
-# the same RUN, so only checked wheels reach /wheels.
+# The token is a BuildKit secret, scoped by a credential helper to this RUN. The checker is fetched by its
+# commit ID here and checks the wheels before they are sealed; it travels in the artifact beside them.
 RUN --mount=type=bind,target=/ctx \
     --mount=type=secret,id=python_libraries_token,required=true \
     set -euo pipefail; \
@@ -16,15 +20,34 @@ RUN --mount=type=bind,target=/ctx \
         GIT_CONFIG_KEY_0=credential.https://github.com/Gill-Bates/python-libraries.git.helper \
         GIT_CONFIG_VALUE_0='!f() { echo username=x-access-token; echo "password=$(cat /run/secrets/python_libraries_token)"; }; f' \
         GIT_CONFIG_KEY_1=credential.useHttpPath GIT_CONFIG_VALUE_1=true; \
-    python /ctx/.github/scripts/private_requirements.py private /ctx/*/pyproject.toml > /tmp/private-requirements.txt; \
-    expected="$(wc -l < /tmp/private-requirements.txt)"; \
+    tool=/ctx/.github/scripts/private_wheels.py; \
+    locks=(); \
+    for lock in /ctx/*/uv.lock; do locks+=(--lock "$lock"); done; \
+    (( ${#locks[@]} >= 2 )) || { echo "no tool uv.lock found" >&2; exit 1; }; \
+    python "$tool" "${locks[@]}" expected > /tmp/expected.txt; \
+    for lock in /ctx/*/uv.lock; do \
+        python "$tool" --lock "$lock" --pyproject "$(dirname "$lock")/pyproject.toml" requirements; \
+    done | sort -u > /tmp/private-requirements.txt; \
+    expected="$(wc -l < /tmp/expected.txt)"; \
+    [[ "$(wc -l < /tmp/private-requirements.txt)" == "$expected" ]] \
+        || { echo "requirement lines differ from the locked package set" >&2; exit 1; }; \
     tr '\n' '\0' < /tmp/private-requirements.txt \
-        | xargs -0 -n1 -P"$expected" pip wheel --no-cache-dir --no-deps --wheel-dir /wheels; \
-    built="$(find /wheels -name 'gillbates_*.whl' | wc -l)"; \
-    (( built == expected )) || { echo "built ${built} gillbates wheels, expected ${expected}" >&2; exit 1; }; \
-    python /ctx/.github/scripts/check_private_packages.py --require-stripped wheels /wheels; \
-    rm -f /tmp/private-requirements.txt
-
-# Only the wheels leave the build: `--output type=local,dest=<dir>` writes them flat into <dir>.
+        | xargs -0 -n1 -P"$expected" pip wheel --no-cache-dir --no-deps --wheel-dir /artifact/wheels; \
+    git init -q /tmp/shared; \
+    git -C /tmp/shared fetch -q --depth 1 https://github.com/Gill-Bates/python-libraries.git "$SHARED_CHECKER_COMMIT"; \
+    git -C /tmp/shared checkout -q --detach FETCH_HEAD; \
+    [[ "$(git -C /tmp/shared rev-parse HEAD)" == "$SHARED_CHECKER_COMMIT" ]] \
+        || { echo "checked-out checker commit differs from the pin" >&2; exit 1; }; \
+    mkdir -p /artifact/checker; \
+    for file in check_private_packages.py cython_packages.py; do \
+        [[ -f "/tmp/shared/.github/scripts/${file}" ]] || { echo "${file} is missing at the pinned commit" >&2; exit 1; }; \
+        cp "/tmp/shared/.github/scripts/${file}" /artifact/checker/; \
+    done; \
+    python /artifact/checker/check_private_packages.py wheels /artifact/wheels --expected /tmp/expected.txt; \
+    python "$tool" "${locks[@]}" seal /artifact >/dev/null; \
+    python "$tool" "${locks[@]}" verify /artifact >/dev/null; \
+    rm -rf /tmp/private-requirements.txt /tmp/shared /tmp/expected.txt
+# The artifact is wheels/, checker/ and SHA256SUMS beside them: `--output type=local,dest=<dir>` writes them flat into <dir>.
 FROM scratch AS export
-COPY --from=build /wheels/ /
+COPY --from=build /artifact/ /
+USER 10001:10001

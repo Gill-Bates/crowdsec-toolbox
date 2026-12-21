@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/app/geoip.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """Thin adapter over the shared ``gillbates-geoip`` package.

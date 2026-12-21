@@ -1,9 +1,25 @@
 # syntax=docker/dockerfile:1
-# The tested gillbates-* wheels arrive as the named context `wheels` (ci.yml job `wheels`); this
-# empty stage is only the default, so the file parses without it.
+# Builder and runtime share one Python base digest (.github/docker/Dockerfile.wheels).
+ARG PYTHON_IMAGE=python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f
+
+# This tool's own gillbates-* wheels arrive as the named context `wheels` (ci.yml job `wheels`,
+# staged per tool); this empty stage is only the default, so the file parses without it.
 FROM scratch AS wheels
 
-FROM python:3.14-slim AS runtime
+# uv only exports the locked public requirements here; it never reaches the runtime stage.
+FROM ${UV_IMAGE} AS uv
+FROM ${PYTHON_IMAGE} AS requirements
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+COPY --from=uv /uv /usr/local/bin/uv
+RUN --mount=type=bind,source=crowdsec-abuse-reporter/pyproject.toml,target=/src/pyproject.toml \
+    --mount=type=bind,source=crowdsec-abuse-reporter/uv.lock,target=/src/uv.lock \
+    cd /src \
+    && uv export --frozen --no-dev --group default --no-emit-project --no-annotate --no-header \
+        | { grep -v '^gillbates-' || true; } > /requirements.txt \
+    && test -s /requirements.txt
+
+FROM ${PYTHON_IMAGE} AS runtime
 
 # Always supplied via `docker buildx build --build-arg ...` (see the root setup.conf);
 # no defaults, this image is never built without them.
@@ -14,6 +30,7 @@ ARG BUILD_DATE
 # Loop timing and health limits are not settings: the entrypoint derives the limits
 # from the schedule and writes them to /tmp/health_limits, which the HEALTHCHECK reads.
 ENV PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONUNBUFFERED=1 \
     ABUSE_DB_PATH=/data/abuse_alerts.db \
     GEOIP_DIR=/tmp/geoip \
@@ -37,25 +54,29 @@ RUN apt-get update && apt-get upgrade -y \
     && groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --home-dir /app --shell /usr/sbin/nologin app
 
-# Only this tool's wheels are installed, from /tmp/libs-wheels as check_private_packages.py expects;
-# `--group` needs pip >= 25.1. pip goes at the end: its SBOM makes Trivy report setuptools 70.3.0 (CVE-2025-47273).
-RUN --mount=type=bind,source=crowdsec-abuse-reporter/pyproject.toml,target=/tmp/pyproject.toml \
-    --mount=type=bind,source=.github/scripts/private_requirements.py,target=/tmp/private_requirements.py \
-    --mount=type=bind,from=wheels,target=/tmp/libs-wheels \
+# The public requirements install from the hashed export of uv.lock; this tool's wheels (the
+# context `wheels`, verified by CI) are checked against its lock and installed as files. pip goes
+# at the end: its SBOM makes Trivy report setuptools 70.3.0 (CVE-2025-47273).
+RUN --mount=type=bind,from=wheels,target=/tmp/libs-wheels \
+    --mount=type=bind,from=requirements,source=/requirements.txt,target=/tmp/requirements.txt \
+    --mount=type=bind,source=.github/scripts/private_wheels.py,target=/tmp/private_wheels.py \
+    --mount=type=bind,source=crowdsec-abuse-reporter/uv.lock,target=/tmp/uv.lock \
+    --mount=type=bind,source=crowdsec-abuse-reporter/pyproject.toml,target=/tmp/pyproject.toml \
     set -eu; \
-    python /tmp/private_requirements.py wheels /tmp/libs-wheels /tmp/pyproject.toml > /tmp/private-wheels.txt; \
-    { python /tmp/private_requirements.py public /tmp/pyproject.toml; cat /tmp/private-wheels.txt; } > /tmp/requirements.txt; \
-    pip install --no-cache-dir --root-user-action=ignore -r /tmp/requirements.txt --group /tmp/pyproject.toml:default; \
+    pip install --no-cache-dir --root-user-action=ignore --require-hashes --only-binary :all: --no-deps -r /tmp/requirements.txt; \
+    python /tmp/private_wheels.py --lock /tmp/uv.lock --pyproject /tmp/pyproject.toml wheels /tmp/libs-wheels > /tmp/wheel-paths; \
+    pip install --no-cache-dir --root-user-action=ignore --no-deps $(cat /tmp/wheel-paths); \
     pip check; \
-    python -c 'import importlib, pathlib; [importlib.import_module(pathlib.Path(w).name.split("-")[0]) for w in open("/tmp/private-wheels.txt").read().split()]'; \
+    python -c 'import importlib, pathlib; [importlib.import_module(w.name.split("-")[0]) for w in pathlib.Path("/tmp/libs-wheels").glob("gillbates_*.whl")]'; \
     find /usr/local/lib -type d -name __pycache__ -path "*/gillbates_*" -prune -exec rm -rf {} +; \
-    rm -f /tmp/requirements.txt /tmp/private-wheels.txt; \
+    rm -f /tmp/wheel-paths; \
     python -m pip uninstall -y pip
 # Copy only the runtime files required by the application. Secrets and mutable
 # state stay outside the image in the mounted data volume.
 # --chmod normalises modes independent of the checkout's umask without a
-# separate chmod layer duplicating the files.
-COPY --chmod=0755 crowdsec-abuse-reporter/app ./app
+# separate chmod layer duplicating the files; the symbolic form keeps modules 0644
+# and directories 0755 (an octal mode would make every .py file executable).
+COPY --chmod=u=rwX,go=rX crowdsec-abuse-reporter/app ./app
 COPY --chmod=0644 crowdsec-abuse-reporter/run.py ./
 COPY --chmod=0755 crowdsec-abuse-reporter/docker/entrypoint.sh ./entrypoint.sh
 
@@ -107,7 +128,7 @@ HEALTHCHECK --interval=5m --timeout=10s --start-period=7m --retries=3 \
         test "$api_age" -ge 0 && test "$api_age" -lt "$api_max" || exit 1; \
         alive() { read -r p t < "$1" || return 1; read -r l < "/proc/$p/stat" || return 1; set -- ${l##*) }; test "$1" != Z || return 1; shift 19; test "$1" = "$t"; }; \
         alive /tmp/api_heartbeat.pid || exit 1; \
-        if test -n "${METRICS_BACKEND:-}" && test "${METRICS_BACKEND}" != none; then \
+        if test "$metrics_max" -gt 0; then \
             alive /tmp/metrics.pid || exit 1; \
             test -f /tmp/metrics_heartbeat || exit 1; \
             m_age=$(($(date +%s) - $(stat -c %Y /tmp/metrics_heartbeat))); \

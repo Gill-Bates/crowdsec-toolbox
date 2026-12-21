@@ -2,6 +2,7 @@
 #
 # crowdsec-metrics-exporter/docker/entrypoint.sh
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 set -euo pipefail
@@ -55,7 +56,10 @@ _SLEEP_PID=""
 
 _shutdown() {
     log INFO entrypoint "Received stop signal — shutting down"
-    for _pid in "${_MAIN_PID}" "${_SLEEP_PID}"; do
+    # The job list also covers a child forked just before the signal, whose PID is not stored yet.
+    local _jobs
+    _jobs="$(jobs -p)"
+    for _pid in "${_MAIN_PID}" "${_SLEEP_PID}" ${_jobs}; do
         if [ -n "${_pid}" ]; then
             kill "${_pid}" 2>/dev/null || true
         fi

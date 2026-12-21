@@ -8,7 +8,7 @@
 
 Subcommands: ``publish`` (version tags, then `-latest` when stable and newest), ``delete-fragments``
 (declared `<tool>-<version>-<arch>` tags), ``prune`` (older releases after a verified `-latest`) and
-``record-pushed-digest``.
+``push-image`` and ``resolve-published`` (the platform digests behind each `<tool>-latest`).
 """
 
 import argparse
@@ -25,17 +25,20 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import tool_list
 from ci_output import REPO_URL, log, print_header, write_outputs
 
 __author__ = "Gill-Bates"
 SCRIPT = Path(__file__).resolve()
 HELP_URL = f"{REPO_URL}/blob/main/.github/scripts/{SCRIPT.name}"
 
-TOOLS = ("abuse-reporter", "metrics-exporter")
+TOOLS = tuple(tool_list.image_names())
 ARCHES = ("amd64", "arm64")
 VERSION_RE = re.compile(r"^([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$")
 NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+IMAGE_ID_RE = DIGEST_RE
+PUSH_TIMEOUT_SECONDS = 1800
 TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 DOCKERHUB_LOGIN_URL = "https://hub.docker.com/v2/users/login/"
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
@@ -394,8 +397,12 @@ def publish_release(
     inspect: Callable[[str], tuple[str, dict[str, str]]],
     list_tags: Callable[[], list[str]],
     tag: Callable[[str, str, str], None],
+    published: dict[str, str] | None = None,
 ) -> bool:
-    """Write both version tags, then both `-latest` tags when stable and newest; True when they moved."""
+    """Write every version tag, then the `-latest` tags when stable and newest; True when they moved.
+
+    ``published`` receives the index digest of each tool's version tag.
+    """
     if version_key(version) is None:
         raise ReleaseTagsError(f"unparseable release version: {version}")
     expected_by_tool = {tool: expected_manifest(digest_dir, tool) for tool in TOOLS}
@@ -413,6 +420,8 @@ def publish_release(
         index_digest, entries = inspect(reference)
         verify_manifest(expected_by_tool[tool], entries, reference)
         index_digests[tool] = index_digest
+        if published is not None:
+            published[tool] = index_digest
         log("info", f"Published and verified {version_tag} ({index_digest}).")
 
     if "-" in version:
@@ -533,17 +542,27 @@ def _require_env(name: str) -> str:
     return value
 
 
-def run_record_pushed_digest() -> int:
-    push_output_file = Path(_require_env("PUSH_OUTPUT_FILE"))
+def local_image_id(reference: str) -> str:
+    image_id = docker_command(["image", "inspect", "--format", "{{.Id}}", reference])
+    if IMAGE_ID_RE.fullmatch(image_id) is None:
+        raise ReleaseTagsError(f"unexpected image ID for {reference}: {image_id!r}")
+    return image_id
+
+
+def run_push_image() -> int:
+    """Push the image that was smoke-tested and scanned, and record the digest this push reports."""
+    reference = f"{_require_env('IMAGE_NAME')}:{_require_env('IMAGE_TAG')}"
+    expected = _require_env("EXPECTED_IMAGE_ID")
+    if IMAGE_ID_RE.fullmatch(expected) is None:
+        raise ReleaseTagsError(f"{expected!r} is not an image ID")
+    current = local_image_id(reference)
+    if current != expected:
+        raise ReleaseTagsError(f"{reference} is {current}, expected the scanned image {expected}")
+    digest = parse_push_digest(docker_command(["push", reference], timeout=PUSH_TIMEOUT_SECONDS))
     digest_file = Path(_require_env("DIGEST_FILE"))
-    try:
-        output = push_output_file.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ReleaseTagsError("Docker push output is missing") from exc
-    digest = parse_push_digest(output)
     digest_file.parent.mkdir(parents=True, exist_ok=True)
     digest_file.write_text(digest, encoding="utf-8")
-    log("info", f"Recorded the successful push digest {digest}.")
+    log("info", f"Pushed {reference} (image {current}) -> {digest}.")
     return 0
 
 
@@ -583,6 +602,7 @@ def run_publish() -> int:
     digest_dir = Path(_require_env("DIGEST_DIR"))
     for tool in TOOLS:
         expected_manifest(digest_dir, tool)
+    published: dict[str, str] = {}
     _docker_login(username, password)
     try:
         latest_published = publish_release(
@@ -594,10 +614,57 @@ def run_publish() -> int:
             inspect=inspect_manifest,
             list_tags=lambda: list_published_tags(username, password),
             tag=tag_manifest,
+            published=published,
         )
     finally:
         _docker_logout()
-    write_outputs({"latest_published": str(latest_published).lower()})
+    write_outputs(
+        {
+            "latest_published": str(latest_published).lower(),
+            "attest_matrix": json.dumps({"include": [{"tool": t, "digest": d} for t, d in published.items()]}),
+        }
+    )
+    return 0
+
+
+def resolve_published(
+    image: str, inspect: Callable[[str], tuple[str, dict[str, str]]]
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Resolve each `<tool>-latest` to its platform digests; returns (scan rows, problems)."""
+    rows: list[dict[str, str]] = []
+    problems: list[str] = []
+    for tool in TOOLS:
+        reference = f"{image}:{tool}-latest"
+        try:
+            index_digest, entries = inspect(reference)
+        except ReleaseTagsError as exc:
+            problems.append(f"{tool}: no published image ({reference}): {exc}")
+            continue
+        absent = [f"linux/{arch}" for arch in ARCHES if f"linux/{arch}" not in entries]
+        if absent:
+            problems.append(f"{tool}: {reference} lacks {', '.join(absent)}")
+            continue
+        for platform, digest in sorted(entries.items()):
+            rows.append(
+                {
+                    "tool": tool,
+                    "arch": platform.removeprefix("linux/").replace("/", "-"),
+                    "digest": digest,
+                    "index_digest": index_digest,
+                }
+            )
+    return rows, problems
+
+
+def run_resolve_published() -> int:
+    rows, problems = resolve_published(_require_env("IMAGE_NAME"), inspect_manifest)
+    for problem in problems:
+        log("error", problem)
+    for row in rows:
+        log("info", f"{row['tool']} {row['arch']}: {row['digest']} (index {row['index_digest']})")
+    write_outputs(
+        {"matrix": json.dumps({"include": rows}), "has_rows": str(bool(rows)).lower(), "problems": "; ".join(problems)}
+    )
     return 0
 
 
@@ -621,7 +688,8 @@ COMMANDS: dict[str, Callable[[], int]] = {
     "publish": run_publish,
     "delete-fragments": run_delete_fragments,
     "prune": run_prune,
-    "record-pushed-digest": run_record_pushed_digest,
+    "push-image": run_push_image,
+    "resolve-published": run_resolve_published,
 }
 
 

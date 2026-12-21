@@ -1,0 +1,164 @@
+#
+# .github/workflows/security.yml
+# Purpose: manual rescan of the published `<tool>-latest` images on Docker Hub. The release
+#   gate answers "was the image acceptable when it was built"; this answers "is it
+#   acceptable today". Read-only: it scans by digest and never builds, tags, pushes or deletes.
+#   A failed run opens or updates one tracking issue.
+# Related: release.yml (release gate and scan policy), ci.yml (source checks).
+#
+
+name: Security rescan
+run-name: security-rescan-${{ github.run_number }}
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: security-rescan
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # The repository is public, so no registry login is made.
+  IMAGE_NAME: giiibates/crowdsec-toolbox
+
+jobs:
+  # Resolves each tool's `-latest` tag to the digest of every published platform. A tool
+  # without a complete image is listed in `problems` and fails the `complete` job.
+  resolve:
+    name: Resolve published digests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      has_rows: ${{ steps.resolve.outputs.has_rows }}
+      problems: ${{ steps.resolve.outputs.problems }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Before the banner: the helper scripts need the requires-python interpreter.
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - name: Agent banner and job temp directory
+        run: python3 .github/scripts/ci_job_setup.py
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Resolve latest tags to platform digests
+        id: resolve
+        run: python3 .github/scripts/release_tags.py resolve-published
+
+  scan:
+    name: Rescan ${{ matrix.tool }} ${{ matrix.arch }}
+    needs: resolve
+    if: ${{ needs.resolve.outputs.has_rows == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - name: Agent banner and job temp directory
+        run: python3 .github/scripts/ci_job_setup.py
+
+      # Complete report first, the verdict from trivy_report.py; the platform is addressed by digest.
+      - name: Trivy vulnerability scan
+        id: trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          # Trivy loads ./.trivyignore by default; the report must stay complete.
+          TRIVY_IGNOREFILE: /dev/null
+        with:
+          cache: 'true'
+          scan-type: 'image'
+          image-ref: ${{ format('docker.io/{0}@{1}', env.IMAGE_NAME, matrix.digest) }}
+          format: 'json'
+          output: 'trivy-${{ matrix.tool }}-${{ matrix.arch }}.json'
+          list-all-pkgs: true
+          scanners: 'vuln'
+          timeout: '10m'
+
+      - name: Evaluate Trivy report
+        if: ${{ !cancelled() && steps.trivy.conclusion != 'skipped' }}
+        env:
+          TOOL: ${{ matrix.tool }}
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ matrix.digest }}
+          IMAGE_REF: ${{ format('docker.io/{0}@{1}', env.IMAGE_NAME, matrix.digest) }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/trivy_report.py status "trivy-${TOOL}-${ARCH}.json" \
+            --expect-class os-pkgs --expect-class lang-pkgs \
+            --expect-ref "$IMAGE_REF" \
+            --ignorefile .trivyignore --fail-on-findings \
+            --summary-title "Trivy rescan (${TOOL}, ${ARCH}, ${DIGEST})" --list 20 >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Trivy report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: trivy-rescan-${{ matrix.tool }}-${{ matrix.arch }}
+          path: trivy-${{ matrix.tool }}-${{ matrix.arch }}.json
+          retention-days: 30
+          if-no-files-found: warn
+
+  # A tool without a complete published image is a failure, not a shorter scan.
+  complete:
+    name: Every tool has a published image
+    needs: resolve
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.problems != '' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Report missing images
+        env:
+          PROBLEMS: ${{ needs.resolve.outputs.problems }}
+        run: |
+          echo "::error::${PROBLEMS}"
+          exit 1
+
+  # One tracking issue per failure, not one per run. Only this job may write issues.
+  report-failure:
+    name: Report failed rescan
+    needs: [resolve, scan, complete]
+    if: ${{ failure() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read  # checkout of the helper scripts
+      issues: write
+
+    steps:
+      - name: Checkout job helper
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - name: Agent banner and job temp directory
+        run: python3 .github/scripts/ci_job_setup.py
+
+      - name: Open or update the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/failure_issue.py --title "Security rescan failed"

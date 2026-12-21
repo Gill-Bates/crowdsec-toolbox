@@ -2160,7 +2160,7 @@
         "spec": {
           "id": 23,
           "title": "QuestDB Retention and Downsampling",
-          "description": "Exporter-maintained QuestDB state for the selected alert table. Dashboard alert panels query the raw table, not the rollup view. When the selected range exceeds Raw Window, the raw panels show only data retained in that table. Raw Window counts whole days: 0 can mean no TTL or a TTL shorter than one day. Check Total Retention to distinguish them.",
+          "description": "Exporter-maintained QuestDB state for the selected alert table. Dashboard alert panels query the raw table, not the rollup view. When the selected range exceeds Managed Raw TTL (days), the raw panels show only data retained in that table. A Managed Raw TTL of 0 means the exporter keeps no TTL on the raw table; Rollup View names the materialized view that holds the downsampled history.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -2179,7 +2179,7 @@
                       "spec": {
                         "format": 1,
                         "queryType": "sql",
-                        "rawSql": "SELECT profile AS \"Profile\", raw_days AS \"Raw Window (days)\", rollup_interval AS \"Rollup Interval\", rollup_view AS \"Rollup View\", total_ttl AS \"Total Retention\"\nFROM \"_crowdsec_downsampling\"\nWHERE table_name = '${table}'\nLATEST ON timestamp PARTITION BY table_name;"
+                        "rawSql": "SELECT status AS \"Status\", ttl_days AS \"Managed Raw TTL (days)\", views AS \"Rollup View\"\nFROM \"_crowdsec_exporter_retention\"\nWHERE table_name = ${table:sqlstring} AND object = ${table:sqlstring}\nLATEST ON timestamp PARTITION BY object;"
                       }
                     },
                     "refId": "A",
@@ -2575,13 +2575,13 @@
             "spec": {
               "format": 1,
               "queryType": "sql",
-              "rawSql": "SELECT table_name FROM tables() WHERE NOT table_name ~ '_events$' AND NOT table_name ~ '_rollup_[^_]+_v[0-9]+$' AND NOT table_name ~ '^_' ORDER BY table_name;"
+              "rawSql": "SELECT table_name FROM tables() WHERE NOT table_name ~ '_events$' AND NOT table_name ~ '_rollup_[^_]+_v[0-9a-f]+$' AND NOT table_name ~ '^_' ORDER BY table_name;"
             }
           },
           "regex": "",
           "regexApplyTo": "value",
           "sort": "alphabeticalAsc",
-          "definition": "SELECT table_name FROM tables() WHERE NOT table_name ~ '_events$' AND NOT table_name ~ '_rollup_[^_]+_v[0-9]+$' AND NOT table_name ~ '^_' ORDER BY table_name;",
+          "definition": "SELECT table_name FROM tables() WHERE NOT table_name ~ '_events$' AND NOT table_name ~ '_rollup_[^_]+_v[0-9a-f]+$' AND NOT table_name ~ '^_' ORDER BY table_name;",
           "options": [],
           "multi": false,
           "includeAll": false,
@@ -2593,8 +2593,8 @@
         "spec": {
           "name": "host",
           "current": {
-            "text": "",
-            "value": ""
+            "text": "$__all",
+            "value": "$__all"
           },
           "label": "Host",
           "hide": "dontHide",
@@ -2628,8 +2628,8 @@
         "spec": {
           "name": "scenario",
           "current": {
-            "text": "",
-            "value": ""
+            "text": "$__all",
+            "value": "$__all"
           },
           "label": "Scenario",
           "hide": "dontHide",
@@ -2663,8 +2663,8 @@
         "spec": {
           "name": "country",
           "current": {
-            "text": "",
-            "value": ""
+            "text": "$__all",
+            "value": "$__all"
           },
           "label": "Country",
           "hide": "dontHide",

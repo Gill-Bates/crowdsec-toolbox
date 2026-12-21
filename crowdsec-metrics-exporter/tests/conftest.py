@@ -2,6 +2,7 @@
 #
 # crowdsec-metrics-exporter/tests/conftest.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 # app.config reads the environment at import time and exits on invalid values,
@@ -10,7 +11,18 @@ import os
 
 import pytest
 
-_PREFIXES = ("LOG_LEVEL", "METRICS_BACKEND", "CROWDSEC_", "INFLUXDB_", "QUESTDB_", "EVENTS_", "HOSTNAME_OVERRIDE")
+_PREFIXES = (
+    "LOG_LEVEL",
+    "METRICS_BACKEND",
+    "CROWDSEC_",
+    "INFLUXDB_",
+    "QUESTDB_",
+    "EVENTS_",
+    "RUN_",
+    "REQUEST_",
+    "GIT_SHA",
+    "HOSTNAME_OVERRIDE",
+)
 
 for _key in [key for key in os.environ if key.startswith(_PREFIXES)]:
     del os.environ[_key]
@@ -42,6 +54,6 @@ def sent_payloads(monkeypatch):
 @pytest.fixture(autouse=True)
 def no_release_lookup(monkeypatch):
     """Keep the startup banner offline; tests of the lookup itself patch it again."""
-    from gillbates_logging import version_check
+    import gillbates_github_release_checker
 
-    monkeypatch.setattr(version_check, "fetch_latest_version", lambda _repo: None)
+    monkeypatch.setattr(gillbates_github_release_checker, "version_notice", lambda *_args, **_kwargs: None)

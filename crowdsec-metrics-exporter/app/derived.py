@@ -2,10 +2,11 @@
 #
 # crowdsec-metrics-exporter/app/derived.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """
-Runtime values that used to be operator settings.
+Runtime values derived from observable facts instead of operator settings.
 
 Every function is pure: it turns observable facts (the run interval, the payload size, the
 retention that is already configured) into a value inside a safety range. The ranges are a net
@@ -49,12 +50,20 @@ def max_jitter_seconds(interval_seconds: int) -> int:
 
 
 def timeout_cap_seconds(interval_seconds: int) -> float:
-    """Return the longest single-request timeout: half the interval, so a hung call cannot eat the next slot."""
+    """Return the longest single-request timeout: half the interval, so one hung call cannot eat the next slot.
+
+    The ladder of `lapi_timeouts` retries after each timeout, so a LAPI that never answers can hold a
+    run for the sum of all rungs (about twice this cap); the entrypoint then skips the missed slots.
+    """
     return min(max(interval_seconds / 2, _MIN_TIMEOUT_CAP_SECONDS), _MAX_TIMEOUT_CAP_SECONDS)
 
 
 def lapi_timeouts(interval_seconds: int) -> tuple[float, ...]:
-    """Return the request timeouts to try in order; each one is used only after the previous one timed out."""
+    """Return the request timeouts to try in order; each one is used only after the previous one timed out.
+
+    The rungs add up to roughly twice the last one, so the worst case of one LAPI operation exceeds
+    the cap of a single request.
+    """
     cap = timeout_cap_seconds(interval_seconds)
     ladder = []
     timeout = _FIRST_TIMEOUT_SECONDS
@@ -104,7 +113,10 @@ def split_endpoint(name: str, raw: str) -> tuple[str, int | None, bool] | None:
     """
     if "://" not in raw:
         return None
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        raise ValueError(f"{name} is not a valid URL, got {raw!r}") from None
     if parts.scheme not in {"http", "https"}:
         raise ValueError(f"{name} must start with http:// or https://, got {raw!r}")
     if parts.path not in {"", "/"} or parts.query or parts.fragment or "@" in parts.netloc:
@@ -113,9 +125,13 @@ def split_endpoint(name: str, raw: str) -> tuple[str, int | None, bool] | None:
         port = parts.port
     except ValueError:
         raise ValueError(f"{name} has an invalid port, got {raw!r}") from None
+    if port is not None and port < 1:
+        raise ValueError(f"{name} has an invalid port, got {raw!r}")
     host = parts.hostname
     if not host:
         raise ValueError(f"{name} has no host name, got {raw!r}")
+    if any(ch.isspace() or not ch.isprintable() for ch in host):
+        raise ValueError(f"{name} must not contain whitespace or control characters, got {raw!r}")
     if ":" in host:
         host = f"[{host}]"
     return host, port, parts.scheme == "https"

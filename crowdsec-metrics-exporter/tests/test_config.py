@@ -2,9 +2,10 @@
 #
 # crowdsec-metrics-exporter/tests/test_config.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
-# Pure parsing and validation helpers of app.config; no network, no settings.env.
+# Configuration parsing and validation without network access.
 import os
 import subprocess
 import sys
@@ -13,50 +14,6 @@ from pathlib import Path
 import pytest
 
 from app import config
-
-
-@pytest.mark.parametrize(
-    ("line", "expected"),
-    [
-        ("KEY=value", ("KEY", "value")),
-        ("export KEY=value", ("KEY", "value")),
-        ('KEY="quoted value"', ("KEY", "quoted value")),
-        ("KEY='single'", ("KEY", "single")),
-        ("KEY=value # inline comment", ("KEY", "value")),
-        ("KEY=pass#word", ("KEY", "pass#word")),
-        ("KEY=a=b", ("KEY", "a=b")),
-        ('KEY="value" # comment', ("KEY", "value")),
-        ("KEY='value'   # comment", ("KEY", "value")),
-        ('KEY="a # b" # comment', ("KEY", "a # b")),
-        ('KEY="a#b"', ("KEY", "a#b")),
-        ('KEY=""', ("KEY", "")),
-        ('KEY="" # empty', ("KEY", "")),
-        ('KEY="unterminated', ("KEY", '"unterminated')),
-    ],
-)
-def test_parse_env_line_accepts_dotenv_forms(line, expected):
-    assert config._parse_env_line(line) == expected
-
-
-@pytest.mark.parametrize("line", ["", "   ", "# comment", "no equals sign", "1BAD=x", "=value", "BAD KEY=x"])
-def test_parse_env_line_ignores_non_assignments(line):
-    assert config._parse_env_line(line) is None
-
-
-def test_load_settings_env_override_controls_precedence(tmp_path, monkeypatch):
-    env_file = tmp_path / "settings.env"
-    env_file.write_text("EXPORTER_TEST_KEY=from-file\n", encoding="utf-8")
-    monkeypatch.setenv("EXPORTER_TEST_KEY", "ambient")
-
-    config.load_settings_env(env_file, override=False)
-    assert config.os.environ["EXPORTER_TEST_KEY"] == "ambient"
-
-    config.load_settings_env(env_file, override=True)
-    assert config.os.environ["EXPORTER_TEST_KEY"] == "from-file"
-
-
-def test_load_settings_env_missing_file_is_not_an_error(tmp_path):
-    config.load_settings_env(tmp_path / "absent.env", override=True)
 
 
 @pytest.mark.parametrize("raw", ["true", " TRUE ", "True"])
@@ -127,15 +84,38 @@ def test_require_bare_host_rejects_scheme_path_and_port(raw):
         config._require_bare_host("QUESTDB_URL", raw)
 
 
-def _import_config(env=None):
+@pytest.mark.parametrize("raw", ["/", "///", "  ", "bad host", "bad\nhost", "bad\x00host"])
+def test_require_bare_host_rejects_empty_host_and_stray_characters(raw):
+    with pytest.raises(SystemExit):
+        config._require_bare_host("QUESTDB_URL", raw)
+
+
+def test_host_with_a_port_points_to_the_url_form(capsys):
+    with pytest.raises(SystemExit):
+        config._require_bare_host("QUESTDB_URL", "db.example.org:9000")
+    assert "use http(s)://host[:port] in QUESTDB_URL" in capsys.readouterr().err
+
+
+_ENDPOINT_NAMES = "INFLUXDB_URL INFLUXDB_PORT INFLUXDB_USE_HTTPS QUESTDB_URL QUESTDB_PORT QUESTDB_USE_HTTPS"
+_SETTING_PREFIXES = (
+    "LOG_LEVEL",
+    "METRICS_BACKEND",
+    "CROWDSEC_",
+    "INFLUXDB_",
+    "QUESTDB_",
+    "EVENTS_",
+    "RUN_",
+    "REQUEST_",
+    "GIT_SHA",
+    "HOSTNAME_OVERRIDE",
+)
+
+
+def _import_config(
+    env=None, names="CROWDSEC_LAPI_CREDENTIALS_PATH QUESTDB_TABLE EVENTS_TABLE INFLUXDB_URL QUESTDB_URL"
+):
     """Import app.config in a fresh process so import-time validation runs on `env` alone."""
-    base = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("CROWDSEC_", "INFLUXDB_", "QUESTDB_", "EVENTS_", "RUN_", "REQUEST_"))
-    }
-    base.pop("METRICS_BACKEND", None)
-    names = "CROWDSEC_LAPI_CREDENTIALS_PATH QUESTDB_TABLE EVENTS_TABLE INFLUXDB_URL QUESTDB_URL"
+    base = {k: v for k, v in os.environ.items() if not k.startswith(_SETTING_PREFIXES)}
     code = f"import app.config as c; print(*(getattr(c, n) for n in {names!r}.split()), sep='|')"
     return subprocess.run(
         [sys.executable, "-c", code],
@@ -182,18 +162,6 @@ def test_config_error_cannot_forge_a_second_line(capsys):
     assert len(capsys.readouterr().err.splitlines()) == 1
 
 
-def _endpoint(env, names="INFLUXDB_URL INFLUXDB_PORT INFLUXDB_USE_HTTPS QUESTDB_URL QUESTDB_PORT QUESTDB_USE_HTTPS"):
-    code = f"import app.config as c; print(*(getattr(c, n) for n in {names!r}.split()), sep='|')"
-    return subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=Path(__file__).resolve().parents[1],
-        env={**{k: v for k, v in os.environ.items() if not k.startswith(("INFLUXDB_", "QUESTDB_"))}, **env},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
@@ -202,12 +170,12 @@ def _endpoint(env, names="INFLUXDB_URL INFLUXDB_PORT INFLUXDB_USE_HTTPS QUESTDB_
         ({"QUESTDB_URL": "http://db:9000"}, "localhost|443|True|db|9000|False"),
         ({"QUESTDB_URL": "https://db.example.com"}, "localhost|443|True|db.example.com|443|True"),
         ({"INFLUXDB_URL": "http://[::1]:8086"}, "[::1]|8086|False|localhost|9000|False"),
-        # A bare host keeps honoring the removed port and scheme settings.
+        # A bare host keeps honoring the deprecated port and scheme settings.
         (
             {"INFLUXDB_URL": "iflx", "INFLUXDB_PORT": "8086", "INFLUXDB_USE_HTTPS": "false"},
             "iflx|8086|False|localhost|9000|False",
         ),
-        # With a scheme in the URL the removed settings are ignored.
+        # With a scheme in the URL the deprecated settings are ignored.
         (
             {"INFLUXDB_URL": "https://iflx", "INFLUXDB_PORT": "8086", "INFLUXDB_USE_HTTPS": "false"},
             "iflx|443|True|localhost|9000|False",
@@ -215,16 +183,63 @@ def _endpoint(env, names="INFLUXDB_URL INFLUXDB_PORT INFLUXDB_USE_HTTPS QUESTDB_
     ],
 )
 def test_endpoint_is_derived_from_the_url(env, expected):
-    result = _endpoint({"INFLUXDB_TOKEN": "x", **env})
+    result = _import_config({"INFLUXDB_TOKEN": "x", **env}, names=_ENDPOINT_NAMES)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == expected
 
 
-@pytest.mark.parametrize("url", ["ftp://db", "https://db/path", "https://u:p@db", "https://db?x=1", "https://db:99999"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://db",
+        "https://db/path",
+        "https://u:p@db",
+        "https://db?x=1",
+        "https://db:99999",
+        "http://db:0",
+        "https://db:0",
+        "https://[::1",
+        "http://[nope]:9000",
+        "http://[1:2:3:4:5:6:7:8:9]:9000",
+        "http://bad host:9000",
+        "/",
+        "///",
+    ],
+)
 def test_url_with_unusable_parts_aborts(url):
-    result = _endpoint({"INFLUXDB_TOKEN": "x", "QUESTDB_URL": url})
+    result = _import_config({"INFLUXDB_TOKEN": "x", "QUESTDB_URL": url}, names=_ENDPOINT_NAMES)
     assert result.returncode != 0
     assert "QUESTDB_URL" in result.stderr
+
+
+@pytest.mark.parametrize("ttl", ["12h", "23h", "1h"])
+def test_questdb_ttl_below_one_day_aborts_instead_of_lifting_retention(ttl):
+    result = _import_config({"INFLUXDB_TOKEN": "x", "QUESTDB_TTL": ttl}, names="QUESTDB_TTL_DAYS")
+    assert result.returncode != 0
+    assert "QUESTDB_TTL must be 0 or at least 1d" in result.stderr
+
+
+@pytest.mark.parametrize(("ttl", "days"), [("0", "None"), ("0d", "None"), ("24h", "1"), ("365d", "365")])
+def test_questdb_ttl_of_zero_or_whole_days_is_accepted(ttl, days):
+    result = _import_config({"INFLUXDB_TOKEN": "x", "QUESTDB_TTL": ttl}, names="QUESTDB_TTL_DAYS")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == days
+
+
+@pytest.mark.parametrize("name", ["INFLUXDB_TOKEN", "QUESTDB_TOKEN", "QUESTDB_USERNAME", "QUESTDB_PASSWORD"])
+def test_credentials_with_control_characters_abort_at_startup(name):
+    result = _import_config({"INFLUXDB_TOKEN": "x", name: "se\ncret"}, names="INFLUXDB_URL")
+    assert result.returncode != 0
+    assert f"{name} contains invalid control characters" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("true", "True"), ("True", "False"), (" true", "False"), ("yes", "False")]
+)
+def test_run_once_matches_the_entrypoint_exactly(value, expected):
+    result = _import_config({"INFLUXDB_TOKEN": "x", "RUN_ONCE": value}, names="RUN_ONCE")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
 
 
 def test_removed_settings_are_named_once_each():
@@ -254,3 +269,39 @@ def test_setting_check_module_warns_on_stderr_in_the_log_layout():
     assert result.returncode == 0
     assert result.stdout == ""
     assert " | WARNING  | crowdsec_metrics | CROWDSEC_ALERT_LIMIT is no longer read" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("env", "names", "expected"),
+    [
+        ({"LOG_LEVEL": " ", "METRICS_BACKEND": ""}, "LOG_LEVEL METRICS_BACKEND", "INFO|influxdb2"),
+        (
+            {"INFLUXDB_ORGANIZATION": "", "INFLUXDB_BUCKET": " "},
+            "INFLUXDB_ORGANIZATION INFLUXDB_BUCKET",
+            "myOrg|crowdsec",
+        ),
+        ({"QUESTDB_TTL": ""}, "QUESTDB_TTL_DAYS", "365"),
+    ],
+)
+def test_empty_settings_use_their_defaults(env, names, expected):
+    result = _import_config({"INFLUXDB_TOKEN": "x", **env}, names=names)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, "dev"), ("", "dev"), ("abc1234", "abc1234")])
+def test_git_sha_falls_back_to_dev_for_an_empty_build_arg(value, expected):
+    env = {k: v for k, v in os.environ.items() if k != "GIT_SHA"}
+    if value is not None:
+        env["GIT_SHA"] = value
+    code = "from app.version import GIT_SHA; print(GIT_SHA)"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected

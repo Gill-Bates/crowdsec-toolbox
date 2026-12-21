@@ -2,6 +2,7 @@
 #
 # crowdsec-abuse-reporter/tests/test_adaptive.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
 
 """Bounds and direction of the values derived at runtime instead of set by the operator."""
@@ -61,7 +62,7 @@ class DerivedValueTest(unittest.TestCase):
     def test_run_interval_follows_the_entrypoint_variables(self):
         self.assertEqual(adaptive.run_interval_seconds({"RUN_EVERY_HOUR": "6", "RUN_INTERVAL": "60"}), 21600)
         self.assertEqual(adaptive.run_interval_seconds({"RUN_INTERVAL": "900"}), 900)
-        for env in ({}, {"RUN_INTERVAL": "x"}, {"RUN_EVERY_HOUR": "0"}):
+        for env in ({}, {"RUN_INTERVAL": "x"}, {"RUN_EVERY_HOUR": "0"}, {"RUN_EVERY_HOUR": "²"}):
             with self.subTest(env=env):
                 self.assertEqual(adaptive.run_interval_seconds(env), adaptive.DEFAULT_RUN_INTERVAL_SECONDS)
 
@@ -124,7 +125,20 @@ class ParseEndpointTest(unittest.TestCase):
         self.assertEqual(endpoint, adaptive.Endpoint("h.example", 1, False))
 
     def test_unusable_urls_are_rejected(self):
-        for raw in ("", "ftp://h.example", "https://", "h.example:99999", "h.example:x"):
+        for raw in (
+            "",
+            "ftp://h.example",
+            "https://",
+            "h.example:99999",
+            "h.example:x",
+            "https://user:pw@h.example",
+            "h.example?x=1",
+            "h.example#frag",
+            "http://[nope]:9000",
+            "http://[1:2:3:4:5:6:7:8:9]:9000",
+            "https://[::1",
+            "bad host",
+        ):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 adaptive.parse_endpoint(raw, **self.KW)
 
