@@ -66,7 +66,3 @@ and the run exits `1` when either failed.
 - [Per-Event Export](events.md) — the second pass and its cost
 - [Metrics Backends](../reference/metrics-backends.md) — deduplication, retention, point schema
 - [Grafana Dashboards](../reference/dashboards.md)
-
-!!! important
-    crowdsec-metrics-exporter is an independent community project. It is not
-    affiliated with, endorsed by, or sponsored by CrowdSec.

@@ -59,8 +59,3 @@ docker compose pull && docker compose up -d
 Full configuration reference, delivery guarantees, GeoIP internals, metrics
 backends and Grafana dashboards live in the
 [CrowdSec Toolbox documentation](https://gill-bates.github.io/crowdsec-toolbox/abuse-reporter/).
-
-## Disclaimer
-
-crowdsec-abuse-reporter is an independent community project. It is not affiliated with,
-endorsed by, or sponsored by CrowdSec.

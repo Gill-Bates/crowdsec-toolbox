@@ -71,7 +71,3 @@ move the deployment; see [Delivery Guarantees](delivery.md). With a
 - [GeoIP Databases](geoip.md) — how the location data is kept current
 - [Metrics Backends](../reference/metrics-backends.md) — optional time-series output
 - [Grafana Dashboards](../reference/dashboards.md)
-
-!!! important
-    crowdsec-abuse-reporter is an independent community project. It is not
-    affiliated with, endorsed by, or sponsored by CrowdSec.

@@ -58,10 +58,6 @@ for setup, configuration, and operating notes.
 
 ## License
 
-> [!IMPORTANT]
-> *CrowdSec Toolbox* is an independent community project. It is not affiliated
-> with, endorsed by, or sponsored by CrowdSec.
-
 This repository is released under the [Mozilla Public License 2.0](LICENSE). The Docker images also contain
 proprietary `gillbates-*` libraries as compiled modules: personal, non-commercial use as part of the
 image is allowed, any commercial use needs prior written permission from the copyright holder.

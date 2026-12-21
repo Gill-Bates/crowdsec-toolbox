@@ -4,8 +4,6 @@
 
 Two independent tools that act on CrowdSec decisions, built for `linux/amd64` and `linux/arm64`. The abuse reporter sends an X-ARF abuse report to the responsible network contact; the metrics exporter writes the decisions to InfluxDB 2.x or QuestDB. Both read the CrowdSec Local API and need no Docker socket.
 
-> **Note:** CrowdSec Toolbox is an independent community project, not affiliated with or endorsed by CrowdSec.
-
 ## Get started
 
 Follow the [Docker guide](https://gill-bates.github.io/crowdsec-toolbox/getting-started/docker/): copy `settings.env.example` to `settings.env`, fill it in and start the container with `docker compose up -d`.

@@ -131,10 +131,6 @@ Import the JSON, choose a QuestDB data source and table, then follow the
 - [Security](reference/security.md) — secrets and network access
 - [Troubleshooting](troubleshooting.md) — fixes by symptom
 
-!!! important
-    *CrowdSec Toolbox* is an independent community project. It is not affiliated
-    with, endorsed by, or sponsored by CrowdSec.
-
 ## License
 
 Released under the [Mozilla Public License 2.0](https://github.com/Gill-Bates/crowdsec-toolbox/blob/main/LICENSE). The Docker images also contain
