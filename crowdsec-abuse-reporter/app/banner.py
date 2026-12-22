@@ -7,6 +7,8 @@
 
 """Startup banner: this tool supplies the logo and title; gillbates-logging does the rest."""
 
+from pathlib import Path
+
 import gillbates_logging
 
 from .version import GIT_SHA as _DEFAULT_GIT_SHA
@@ -24,7 +26,7 @@ _LOGO = r"""
 """
 
 
-def print_banner(version: str | None = None, git_sha: str | None = None) -> None:
+def print_banner(version: str | None = None, git_sha: str | None = None, cache_path: Path | None = None) -> None:
     """Print the startup banner with this tool's logo and title."""
     gillbates_logging.print_app_banner(
         _LOGO,
@@ -32,4 +34,5 @@ def print_banner(version: str | None = None, git_sha: str | None = None) -> None
         version=_DEFAULT_VERSION if version is None else version,
         git_sha=_DEFAULT_GIT_SHA if git_sha is None else git_sha,
         release_repo=RELEASE_REPO,
+        cache_path=cache_path,
     )

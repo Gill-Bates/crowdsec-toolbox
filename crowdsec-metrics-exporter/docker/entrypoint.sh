@@ -177,6 +177,7 @@ fi
 # Removed or deprecated settings are named once here; main.py stays quiet because of the marker.
 python -m app.settings_compat || true
 export SETTINGS_CHECKED=1
+export RELEASE_CACHE_PATH="$STATE_DIR/release_check.json"
 if [ "${RUN_ONCE:-false}" = "true" ]; then
     run_once "$@"
     exit $?

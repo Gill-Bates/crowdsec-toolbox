@@ -7,6 +7,7 @@
 
 import io
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -54,6 +55,19 @@ class BannerTest(unittest.TestCase):
         self.assertTrue(head.rstrip().endswith("| by Gill-Bates"))
         self.assertTrue(tail.endswith("\n\n"))
         lookup.assert_called_once_with("1.9.0", "Gill-Bates/crowdsec-toolbox")
+
+    def test_release_verdict_is_cached_across_starts(self):
+        current = _status(release_checker.ReleaseState.CURRENT)
+        with (
+            tempfile.TemporaryDirectory() as state_dir,
+            patch.object(release_checker, "release_status", return_value=current) as lookup,
+            redirect_stdout(io.StringIO()),
+        ):
+            cache = Path(state_dir) / "release_check.json"
+            print_banner("1.9.0", cache_path=cache)
+            print_banner("1.9.0", cache_path=cache)
+            self.assertTrue(cache.is_file())
+        lookup.assert_called_once()
 
 
 if __name__ == "__main__":

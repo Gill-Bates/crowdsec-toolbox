@@ -19,6 +19,7 @@ import os
 import signal
 import sys
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from gillbates_shutdown_handler import exit_on_signal
@@ -204,7 +205,8 @@ def main() -> int:
     without a usable timestamp). Usable records are still exported in that case,
     and the alert and event tables are attempted independently.
     """
-    print_banner()
+    cache = os.environ.get("RELEASE_CACHE_PATH")
+    print_banner(cache_path=Path(cache) if cache else None)
     print_info(f"Starting CrowdSec → {METRICS_BACKEND} export")
 
     exit_on_signal(_log_interrupt)

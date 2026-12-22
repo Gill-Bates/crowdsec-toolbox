@@ -55,6 +55,7 @@ from app.crowdsec import (
     get_node_ip,
 )
 from app.database import (
+    DB_PATH,
     batch_check_processed_alerts,
     claim_alert_for_send,
     cleanup_old_records,
@@ -1057,7 +1058,7 @@ def _run(started_at: str) -> int:
     setup_logging(LOG_LEVEL)
     # The snapshot loop starts a process every minute; a banner each time would flood the log.
     if not METRICS_ONLY:
-        print_banner()
+        print_banner(cache_path=DB_PATH.with_name("release_check.json"))
 
     # Refuse an unsupported QuestDB before any mail, SQLite write or outbox flush.
     if METRICS_BACKEND == "questdb" and not ensure_questdb_version():
