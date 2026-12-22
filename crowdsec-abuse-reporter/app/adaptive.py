@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 DEFAULT_RUN_INTERVAL_SECONDS = 21600
+# Period of the metrics snapshot loop; docker/entrypoint.sh sets the same value.
+METRICS_SNAPSHOT_SECONDS = 60
 
 LAPI_PROBE_TIMEOUT = 30.0
 _LAPI_TIMEOUT_RANGE = (10.0, 120.0)

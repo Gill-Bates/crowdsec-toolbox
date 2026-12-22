@@ -52,7 +52,7 @@ from app import (
     reportbody,
 )
 from app import main as crowdsec_main
-from app.adaptive import detail_limit, lapi_timeout
+from app.adaptive import METRICS_SNAPSHOT_SECONDS, detail_limit, lapi_timeout
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _ENTRYPOINT = _REPO_ROOT / "docker" / "entrypoint.sh"
@@ -918,7 +918,7 @@ class CrowdsecLapiBindingTest(unittest.TestCase):
             patch.object(crowdsec, "_build_lapi_client", return_value=client) as build,
             patch.object(crowdsec, "_measure_lapi_rtt", return_value=self.RTT),
         ):
-            alerts = crowdsec._fetch_lapi_alerts()
+            alerts = crowdsec._fetch_lapi_alerts(crowdsec.RUN_INTERVAL_SECONDS)
         self.build = build
         return alerts
 
@@ -943,6 +943,23 @@ class CrowdsecLapiBindingTest(unittest.TestCase):
         limit = detail_limit(crowdsec.RUN_INTERVAL_SECONDS, self.RTT)
         api.fetch_alert_details.assert_called_once_with([{"id": 1}], limit=limit)
         self.build.assert_called_once_with(lapi_timeout(self.RTT))
+
+    def test_the_snapshot_interval_bounds_the_detail_requests(self):
+        client = MagicMock()
+        api = client.__enter__.return_value
+        api.fetch_alerts.return_value = [{"id": 1}]
+        api.fetch_alert_details.return_value = EnrichedAlerts(alerts=[{"id": 1}], fetched=1, failed=0, skipped=0)
+        with (
+            patch.object(crowdsec, "_measure_lapi_rtt", return_value=self.RTT),
+            patch.object(crowdsec, "_build_lapi_client", return_value=client),
+        ):
+            crowdsec.get_crowdsec_alerts(quiet=True, interval_seconds=METRICS_SNAPSHOT_SECONDS)
+        limit = detail_limit(METRICS_SNAPSHOT_SECONDS, self.RTT)
+        api.fetch_alert_details.assert_called_once_with([{"id": 1}], limit=limit)
+        self.assertIn(
+            f"readonly METRICS_SNAPSHOT_SECONDS={METRICS_SNAPSHOT_SECONDS}\n",
+            _ENTRYPOINT.read_text(encoding="utf-8"),
+        )
 
     def test_missing_details_warn_but_keep_the_summary_alerts(self):
         summary = [{"id": 1}, {"id": 2}]

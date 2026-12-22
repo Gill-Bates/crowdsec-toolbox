@@ -271,13 +271,13 @@ class LineProtocolTest(unittest.TestCase):
             scenario="ssh",
             recipient="abuse@example.com",
         )
-        with patch.object(crowdsec_main, "get_source_host", return_value="node-one"):
-            line = crowdsec_main.build_report_point(
-                {"id": 1, "source": {"ip": "198.51.100.1"}},
-                result,
-                "reporter.example.net",
-                datetime(2026, 1, 1, tzinfo=UTC),
-            )
+        line = crowdsec_main.build_report_point(
+            {"id": 1, "source": {"ip": "198.51.100.1"}},
+            result,
+            "reporter.example.net",
+            "node-one",
+            datetime(2026, 1, 1, tzinfo=UTC),
+        )
         self.assertTrue(line.startswith("reporter.example.net,"))
         self.assertIn(",host=node-one ", line)
 
@@ -347,6 +347,12 @@ class LineProtocolTest(unittest.TestCase):
 
 
 class BackendWriteTest(unittest.TestCase):
+    def test_client_success_messages_are_debug_only(self):
+        with patch.object(metrics, "print_debug") as debug, patch.object(metrics, "print_info") as info:
+            metrics._LOG.success("written")
+        debug.assert_called_once_with("written")
+        info.assert_not_called()
+
     def test_questdb_uses_bearer_token_and_write_endpoint(self):
         requests = []
 
@@ -599,7 +605,9 @@ class SqliteControlDataOnlyTest(_TempDbMixin, unittest.TestCase):
 
 
 class MainMetricsFlowTest(_TempDbMixin, unittest.TestCase):
-    def _run_main(self, write_ok: bool, outbox_count: int = 0, flush_error=None, decisions=None, pace_error=None):
+    def _run_main(
+        self, write_ok: bool, outbox_count: int = 0, flush_error=None, decisions=None, pace_error=None, extra=None
+    ):
         alert = {"id": 1, "source": {"ip": "8.8.8.8"}, "scenario": "one"}
         result = crowdsec_main.ProcessResult(
             success=True,
@@ -647,6 +655,7 @@ class MainMetricsFlowTest(_TempDbMixin, unittest.TestCase):
             if pace_error is not None:
                 values["pace_after_send"] = MagicMock(side_effect=pace_error)
                 values["deduplicate_and_filter_alerts"] = MagicMock(return_value=([alert, alert], 0, 0, 0))
+            values.update(extra or {})
             for name, value in values.items():
                 stack.enter_context(patch.object(crowdsec_main, name, value))
             stack.enter_context(patch.object(metrics, "METRICS_BACKEND", "questdb"))
@@ -672,6 +681,20 @@ class MainMetricsFlowTest(_TempDbMixin, unittest.TestCase):
         self.assertEqual(self.last_process_calls, 1)
         self.assertEqual(len(flush.call_args.args[0]), 1)
         self.assertEqual(run_state.call_args_list[-1].args[0]["last_run_exit_code"], "1")
+
+    def test_unreadable_host_name_does_not_stop_sending(self):
+        alert = {"id": 1, "source": {"ip": "8.8.8.8"}, "scenario": "one"}
+        code, _flush, _rs = self._run_main(
+            write_ok=True,
+            extra={
+                "get_source_host": MagicMock(side_effect=IsADirectoryError("/run/host/hostname")),
+                "deduplicate_and_filter_alerts": MagicMock(return_value=([alert, alert], 0, 0, 0)),
+                "pace_after_send": MagicMock(),
+                "print_error": MagicMock(),
+            },
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(self.last_process_calls, 2)
 
     def test_non_exception_exit_spools_the_pending_points(self):
         with (
@@ -1233,7 +1256,7 @@ class QuestDbSnapshotGateTest(_QuestDbStubMixin, unittest.TestCase):
             patch.object(crowdsec_main, "METRICS_ENABLED", True),
             patch.object(crowdsec_main, "get_crowdsec_decisions", return_value=[{"id": 1}]),
             patch.object(crowdsec_main, "get_source_host", side_effect=ValueError("bad")),
-            patch.object(crowdsec_main, "print_database_error") as err,
+            patch.object(crowdsec_main, "print_error") as err,
         ):
             self.assertEqual(crowdsec_main._run_metrics_snapshot("h"), 1)
         err.assert_called_once()

@@ -145,7 +145,7 @@ Build the wheels first (the first block of the root `setup.conf`). The root `set
 
 ### External
 - Base image `python:3.14-slim`
-- apt packages: `ca-certificates`, `gosu`, `iproute2`, `tini`
+- apt packages: `ca-certificates`, `gosu`, `tini`
 - A Docker network from which the CrowdSec LAPI, SMTP and DNS are reachable
   (the tracked Compose file uses the default bridge); registry
   `docker.cirrio.de`

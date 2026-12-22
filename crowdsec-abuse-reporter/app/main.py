@@ -32,7 +32,7 @@ from app.abuse import BACKOFF_FACTOR, MAX_RETRIES, RETRY_DELAY, SMTP_TIMEOUT, Un
 from app.abuse import split_recipients as _split_abuse_contacts
 from app.abuse import validate_email as _validate_abuse_email
 from app.abusix import extract_abuse_contact, get_active_nameservers
-from app.adaptive import MailPacer, pending_reap_minutes, worst_case_send_seconds
+from app.adaptive import METRICS_SNAPSHOT_SECONDS, MailPacer, pending_reap_minutes, worst_case_send_seconds
 from app.autowhitelist import auto_whitelisted_asns, detect_own_asns
 from app.banner import print_banner
 from app.config import (
@@ -142,6 +142,12 @@ class ProcessResult:
     # True once a claimed send was attempted (sent or send_error): these are
     # the outcomes exported to the metrics backend.
     finalized: bool = False
+    # No SMTP exchange happened, so the outcome says nothing about the mail server.
+    build_failed: bool = False
+
+
+class ReportBuildError(str):
+    """Error message of a report that could not be built; nothing was sent."""
 
 
 @dataclass
@@ -507,12 +513,10 @@ def deduplicate_and_filter_alerts(
         )
     """
     whitelisted_asns = _effective_whitelisted_asn()
-    ipv4_subnet_to_alert: dict[str, dict] = {}
-    ipv6_subnet_to_alert: dict[str, dict] = {}
+    subnet_to_alert: dict[str, dict] = {}
     invalid_ip_count = 0
     invalid_alert_id_count = 0
     whitelisted_count = 0
-    alerts_to_process: list[dict] = []
 
     for alert in decisions:
         alert_id = get_alert_id(alert)
@@ -543,43 +547,23 @@ def deduplicate_and_filter_alerts(
             invalid_ip_count += 1
             continue
 
-        prefix_length = get_subnet_prefix_length(ip)
-        if prefix_length > 0:
-            try:
-                network = ipaddress.ip_network(f"{ip}/{prefix_length}", strict=False)
-                prefix = str(network.network_address)
+        key = _subnet_key(ip) or ip
+        existing_alert = subnet_to_alert.get(key)
+        # Prefer higher confidence, then more recent.
+        if existing_alert is None or (get_alert_confidence(alert), alert_id) > (
+            get_alert_confidence(existing_alert),
+            get_alert_id(existing_alert) or 0,
+        ):
+            subnet_to_alert[key] = alert
 
-                if network.version == 4:
-                    subnet_dict = ipv4_subnet_to_alert
-                else:
-                    subnet_dict = ipv6_subnet_to_alert
+    # Keys start with the IP version: IPv4 reports go first, each family in arrival order.
+    keys = sorted(subnet_to_alert, key=lambda key: key.partition(":")[0])
+    alerts_to_process = [subnet_to_alert[key] for key in keys]
 
-                existing_alert = subnet_dict.get(prefix)
-
-                if not existing_alert:
-                    subnet_dict[prefix] = alert
-                else:
-                    # Prefer higher confidence, then more recent
-                    current_conf = get_alert_confidence(alert)
-                    existing_conf = get_alert_confidence(existing_alert)
-                    existing_alert_id = get_alert_id(existing_alert) or 0
-
-                    if current_conf > existing_conf or (current_conf == existing_conf and alert_id > existing_alert_id):
-                        subnet_dict[prefix] = alert
-            except ValueError, TypeError:
-                alerts_to_process.append(alert)
-        else:
-            alerts_to_process.append(alert)
-
-    alerts_to_process.extend(ipv4_subnet_to_alert.values())
-    alerts_to_process.extend(ipv6_subnet_to_alert.values())
-
-    total_dedup_count = len(ipv4_subnet_to_alert) + len(ipv6_subnet_to_alert)
-
-    if total_dedup_count > 0:
+    if alerts_to_process:
+        ipv4_count = sum(key.startswith("4:") for key in keys)
         print_config_info(
-            f"Deduplicated to {total_dedup_count} unique subnets "
-            f"({len(ipv4_subnet_to_alert)} IPv4, {len(ipv6_subnet_to_alert)} IPv6)"
+            f"Deduplicated to {len(keys)} unique subnets ({ipv4_count} IPv4, {len(keys) - ipv4_count} IPv6)"
         )
 
     return (
@@ -611,7 +595,7 @@ def send_abuse_report(alert: dict, recipient: str, hostname: str) -> tuple[bool,
         # Subject layout from the XARF e-mail transport guide, plus the scenario for humans.
         subject = f"XARF Abuse Report - {xarf_type} from {ip} ({scenario})"
     except Exception as e:
-        return False, f"Failed to build report: {e}"
+        return False, ReportBuildError(f"Failed to build report: {e}")
     # SMTP traffic may have happened, so an escaped error leaves the outcome unknown: never retry it.
     try:
         return send_abuse_mail(
@@ -660,11 +644,13 @@ def _sqlite_payload(value: str | None) -> str | None:
     return None if value is None else ""
 
 
-def build_report_point(alert: dict, result: ProcessResult, hostname: str, timestamp: datetime | None = None) -> str:
+def build_report_point(
+    alert: dict, result: ProcessResult, hostname: str, source_host: str, timestamp: datetime | None = None
+) -> str:
     """Line-protocol point for one finalized report."""
     return format_report_line(
         measurement_name(hostname),
-        host=get_source_host(),
+        host=source_host,
         alert_id=result.alert_id or 0,
         ip=result.ip,
         scenario=result.scenario,
@@ -863,6 +849,7 @@ def process_single_alert(alert: dict, alert_index: int, total_alerts: int, hostn
         send_seconds=send_seconds,
         db_error=db_error,
         finalized=True,
+        build_failed=isinstance(error_msg, ReportBuildError),
     )
 
 
@@ -878,7 +865,7 @@ def pace_after_send(
 
     Only an actual SMTP exchange counts; a failed send is server pushback and lengthens the delay.
     """
-    if not (result.success or result.error_type == "send_error"):
+    if result.build_failed or not (result.success or result.error_type == "send_error"):
         return
     pacer.record(latency_seconds=result.send_seconds, pushed_back=not result.success)
     delay = pacer.delay(remaining=remaining, elapsed_seconds=elapsed_seconds)
@@ -974,15 +961,15 @@ def _run_metrics_snapshot(hostname: str) -> int:
     if not METRICS_ENABLED:
         return 0
     try:
-        decisions = get_crowdsec_decisions(quiet=True)
+        decisions = get_crowdsec_decisions(quiet=True, interval_seconds=METRICS_SNAPSHOT_SECONDS)
     except Exception as exc:
-        print_database_error(0, f"Failed to fetch decisions for metrics: {exc}")
+        print_error(f"Failed to fetch decisions for metrics: {exc}")
         return 1
 
     try:
         source_host = get_source_host()
     except (OSError, ValueError) as e:
-        print_database_error(0, f"Failed to read host hostname for metrics: {e}")
+        print_error(f"Failed to read host hostname for metrics: {e}")
         return 1
     lines: list[str] = []
     for alert in decisions:
@@ -1009,10 +996,10 @@ def _run_metrics_snapshot(hostname: str) -> int:
         status = write_points(lines, quiet=True)
     except MetricsGateError as e:
         # Nothing was written: the snapshot is superseded by the next one.
-        print_database_error(0, str(e))
+        print_error(str(e))
         return 1
     if status == WriteStatus.WRITTEN_TTL_FAILED:
-        print_database_error(0, "Metrics snapshot was written, but the QuestDB TTL could not be applied")
+        print_error("Metrics snapshot was written, but the QuestDB TTL could not be applied")
     return 0 if status == WriteStatus.OK else 1
 
 
@@ -1070,7 +1057,9 @@ def _run(started_at: str) -> int:
     # Configure logging first so module-level logger.* traces are visible
     # (e.g. in `docker logs`) — otherwise INFO/DEBUG are silently dropped.
     setup_logging(LOG_LEVEL)
-    print_banner()
+    # The snapshot loop starts a process every minute; a banner each time would flood the log.
+    if not METRICS_ONLY:
+        print_banner()
 
     # Refuse an unsupported QuestDB before any mail, SQLite write or outbox flush.
     if METRICS_BACKEND == "questdb" and not ensure_questdb_version():
@@ -1186,7 +1175,7 @@ def _run(started_at: str) -> int:
                 flush_points()
             except MetricsError as e:
                 stats.metrics_errors += 1
-                print_database_error(0, str(e))
+                print_error(str(e))
 
         # Statistics of the retained rows (expired rows and tombstones are not counted), shown once per run.
         try:
@@ -1260,6 +1249,14 @@ def _run(started_at: str) -> int:
         total_to_process = len(alerts_to_process)
         pacer = MailPacer(RUN_INTERVAL_SECONDS)
         send_phase_started = time.monotonic()
+        # Read before the first send: an unreadable host name must not stop the run after a mail went out.
+        source_host: str | None = None
+        if METRICS_ENABLED:
+            try:
+                source_host = get_source_host()
+            except (OSError, ValueError) as e:
+                stats.metrics_errors += 1
+                print_error(f"Failed to read host hostname for metrics, no report points this run: {e}")
         # Whatever ends this block, the points of already-sent mails reach the outbox (see the finally below).
         try:
             try:
@@ -1269,12 +1266,12 @@ def _run(started_at: str) -> int:
                         break
                     result = process_single_alert(alert, processed, total_to_process, hostname)
                     stats.total_processing_time += result.processing_time
-                    if METRICS_ENABLED and result.finalized:
+                    if source_host is not None and result.finalized:
                         try:
-                            metric_lines.append(build_report_point(alert, result, hostname))
-                        except (TypeError, ValueError) as e:
+                            metric_lines.append(build_report_point(alert, result, hostname, source_host))
+                        except (OSError, TypeError, ValueError) as e:
                             stats.metrics_errors += 1
-                            print_database_error(result.alert_id or 0, f"Failed to build metrics point: {e}")
+                            print_error(f"Alert {result.alert_id or 0}: Failed to build metrics point: {e}")
                     # Update statistics for real-time display
                     if result.success and result.recipient:
                         mails_sent_details.append((result.alert_id, result.ip, result.scenario, result.recipient))
@@ -1319,7 +1316,7 @@ def _run(started_at: str) -> int:
                     # Lost or pruned points, a failed QuestDB dedup gate (rows stay
                     # in the outbox) or a failed TTL: none may exit 0.
                     stats.metrics_errors += 1
-                    print_database_error(0, str(e))
+                    print_error(str(e))
             if not flushed:
                 print_log(
                     "WARNING",

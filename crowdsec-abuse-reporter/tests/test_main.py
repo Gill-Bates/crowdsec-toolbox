@@ -134,6 +134,17 @@ class MainHelpersTest(unittest.TestCase):
         send.assert_not_called()
 
     @patch.object(crowdsec_main, "print_config_info")
+    def test_deduplicate_keeps_the_most_confident_alert_per_subnet_and_orders_ipv4_first(self):
+        decisions = [
+            {"id": 1, "source": {"ip": "2001:4860:4860::8888"}},
+            {"id": 2, "source": {"ip": "8.8.8.8"}, "confidence": 2},
+            {"id": 3, "source": {"ip": "8.8.8.9"}},
+            {"id": 4, "source": {"ip": "2001:4860:4860::8844"}},
+        ]
+        with patch.object(crowdsec_main, "print_config_info"):
+            alerts, *_ = crowdsec_main.deduplicate_and_filter_alerts(decisions, set())
+        self.assertEqual([alert["id"] for alert in alerts], [2, 4])
+
     def test_deduplicate_counts_whitelisted_network_and_keeps_others(self, _print_config_info):
         decisions = [
             {"id": 1, "source": {"ip": "8.8.8.8"}, "scenario": "one"},
@@ -500,6 +511,35 @@ class MainHelpersTest(unittest.TestCase):
         self.assertLess(waits[0], waits[1])
         self.assertLess(waits[1], waits[2])
         self.assertLess(waits[5], waits[2])
+
+    def test_a_report_that_could_not_be_built_does_not_affect_pacing(self):
+        alert = {"id": 9, "source": {"ip": "8.8.8.8"}, "scenario": "s"}
+        with (
+            patch.object(crowdsec_main, "extract_abuse_contact", return_value="abuse@example.com"),
+            patch.object(crowdsec_main, "claim_alert_for_send", return_value=True),
+            patch.object(crowdsec_main, "finalize_alert"),
+            patch.object(crowdsec_main, "build_mail_body", side_effect=ValueError("bad")),
+            patch.object(crowdsec_main, "print_processing"),
+            patch.object(crowdsec_main, "print_mail_error"),
+        ):
+            result = crowdsec_main.process_single_alert(alert, 1, 2, "host")
+        pacer = MagicMock()
+        mock_sleep, _ = self._pace(pacer, result)
+        self.assertEqual(result.error_type, "send_error")
+        pacer.record.assert_not_called()
+        mock_sleep.assert_not_called()
+
+    def test_the_metrics_snapshot_process_prints_no_banner(self):
+        with (
+            patch.object(crowdsec_main, "METRICS_ONLY", True),
+            patch.object(crowdsec_main, "METRICS_BACKEND", "influxdb2"),
+            patch.object(crowdsec_main, "setup_logging"),
+            patch.object(crowdsec_main, "get_node_ip", return_value="203.0.113.1"),
+            patch.object(crowdsec_main, "_run_metrics_snapshot", return_value=0),
+            patch.object(crowdsec_main, "print_banner") as banner,
+        ):
+            self.assertEqual(crowdsec_main._run("2026-01-01T00:00:00Z"), 0)
+        banner.assert_not_called()
 
     def test_no_wait_after_the_last_mail(self):
         mock_sleep, _ = self._pace(

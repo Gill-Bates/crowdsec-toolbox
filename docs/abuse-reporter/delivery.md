@@ -9,6 +9,11 @@ One CrowdSec alert can cover several IP addresses. Each address is reported on i
 own, to its own abuse contact. A `Range` decision is never reduced to its network
 address and reported as the offender.
 
+Reports are also limited per subnet: one per IPv4 `/24` or IPv6 `/48`. A run
+reports only one address of a subnet (highest confidence, then newest alert), and
+once a report for a subnet was sent or its send state is unknown, other addresses
+in it are not reported again.
+
 ## When a send is interrupted
 
 | Situation | What the reporter does | What you do |

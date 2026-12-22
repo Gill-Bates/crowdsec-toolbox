@@ -269,7 +269,7 @@ def _error(message: str) -> None:
     print_error(message)
 
 
-_LOG = LogSink(debug=_debug, info=_info, success=_info, warning=_warning, error=_error)
+_LOG = LogSink(debug=_debug, info=_info, success=_debug, warning=_warning, error=_error)
 # One attempt plus three retries, the whole backoff ladder of the client.
 _QUESTDB_WRITE_RETRIES = 3
 

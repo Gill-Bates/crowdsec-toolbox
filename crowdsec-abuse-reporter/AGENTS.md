@@ -125,7 +125,7 @@ the database history when migrating to avoid sending reports twice.
 - `gillbates-smtp-client` — report delivery (SMTP transport, retry policy, MIME skeleton)
 - `gillbates-influxdb-client`, `gillbates-questdb-client` — InfluxDB 2.x and QuestDB writes, QuestDB gates, TTL and rollup retention
 - `gillbates-sqlite-toolkit` — SQLite connection policy (private file, WAL) for `app/database.py`
-- `gillbates-tsdb-sqlite` — durable record queue behind `app/outbox.py`; **not yet declared** in `pyproject.toml`/`uv.lock` (needs a tagged release, see the task report `.agents/tasks/crowdsec-review-v1.1.1/report.md`, B-F1)
+- `gillbates-tsdb-sqlite` — durable record queue behind `app/outbox.py`
 - `gillbates-github-release-checker` — release lookup for the startup banner notice (`app/version.py`)
 - `gillbates-logging` — logging core and startup banner; `gillbates-shutdown-handler` — SIGINT/SIGTERM handling
 - stdlib `sqlite3` — storage

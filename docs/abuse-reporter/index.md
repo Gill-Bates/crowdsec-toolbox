@@ -12,6 +12,7 @@ reports.
    database.
 4. Emails an [X-ARF v4.2.0](https://www.x-arf.org/) report to that contact.
 5. Remembers every handled ban, so the same ban is reported **at most once** per source IP.
+   Only one address per IPv4 `/24` or IPv6 `/48` is reported; see [Delivery Guarantees](delivery.md).
 
 Alerts from a whitelisted ASN or network are never reported. Besides the manual
 `WHITELISTED_ASN` and `WHITELISTED_NETWORKS` lists, `AUTOWHITELIST` adds the ASN of the

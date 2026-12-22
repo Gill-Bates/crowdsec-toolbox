@@ -85,7 +85,7 @@ def _measure_lapi_rtt() -> float:
         return time.monotonic() - started
 
 
-def _fetch_lapi_alerts() -> list[dict[str, Any]]:
+def _fetch_lapi_alerts(interval_seconds: float) -> list[dict[str, Any]]:
     """Fetch active alerts, enriched with event detail.
 
     The request timeout and the cap on detail requests follow the measured login round trip.
@@ -100,7 +100,7 @@ def _fetch_lapi_alerts() -> list[dict[str, Any]]:
             logger.warning(f"{e}; further active alerts may be missing from this run")
             alerts = e.alerts
 
-        enriched = client.fetch_alert_details(alerts, limit=detail_limit(RUN_INTERVAL_SECONDS, rtt))
+        enriched = client.fetch_alert_details(alerts, limit=detail_limit(interval_seconds, rtt))
         if enriched.failed or enriched.skipped:
             logger.warning(f"Alert detail missing for {enriched.failed} failed and {enriched.skipped} skipped alert(s)")
         if enriched.fetched:
@@ -151,10 +151,12 @@ def check_lapi_health() -> bool:
         return False
 
 
-def get_crowdsec_alerts(*, quiet: bool = False) -> list[dict[str, Any]]:
+def get_crowdsec_alerts(
+    *, quiet: bool = False, interval_seconds: float = RUN_INTERVAL_SECONDS
+) -> list[dict[str, Any]]:
     """Fetch active CrowdSec alerts through the Local API; `quiet` logs the summary at DEBUG."""
     started = time.monotonic()
-    alerts = _fetch_lapi_alerts()
+    alerts = _fetch_lapi_alerts(interval_seconds)
     logger.log(
         logging.DEBUG if quiet else logging.INFO,
         f"Retrieved {len(alerts)} alerts from CrowdSec LAPI in {time.monotonic() - started:.1f}s",
@@ -255,14 +257,16 @@ def _extract_source_ip_from_alert_payload(alert: dict[str, Any]) -> str | None:
     return _source_ip_from_meta(alert)
 
 
-def get_crowdsec_decisions(*, quiet: bool = False) -> list[dict[str, Any]]:
+def get_crowdsec_decisions(
+    *, quiet: bool = False, interval_seconds: float = RUN_INTERVAL_SECONDS
+) -> list[dict[str, Any]]:
     """Derive reportable decisions from alerts with active decisions.
 
     Returns one enriched decision per non-CAPI ban, so a multi-IP alert yields
     several entries.
     """
     level = logging.DEBUG if quiet else logging.INFO
-    alerts = get_crowdsec_alerts(quiet=quiet)
+    alerts = get_crowdsec_alerts(quiet=quiet, interval_seconds=interval_seconds)
     if not alerts:
         logger.info("CrowdSec returned no alerts with active decisions")
         return []
