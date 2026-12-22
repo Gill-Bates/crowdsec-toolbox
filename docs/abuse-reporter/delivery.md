@@ -12,7 +12,8 @@ address and reported as the offender.
 Reports are also limited per subnet: one per IPv4 `/24` or IPv6 `/48`. A run
 reports only one address of a subnet (highest confidence, then newest alert), and
 once a report for a subnet was sent or its send state is unknown, other addresses
-in it are not reported again.
+in it are not reported for 30 days. The reported `(AlertId, IP)` pair itself is
+never reported again.
 
 ## When a send is interrupted
 
@@ -57,6 +58,8 @@ nothing about whether a mail went out.
 | An alert has no usable timestamp, or its evidence exceeds 5 MiB | The report is marked `failed` and not mailed; the run still exits `0` |
 | The metrics backend is unreachable | The points are kept and sent on the next run; the run exits `0`. Mails are not sent twice. |
 | The outbox of unsent metrics points is nearly full, or points were lost | The run exits `1` |
+| The metrics backend rejects the data for good (HTTP 400, 413, 422, retention drop) | The rejected batch is discarded with an error; the run exits `1` |
+| The metrics backend refuses the write (credentials, target, any other status) | The points are kept; the run exits `1` |
 | QuestDB is older than version 10 or its version cannot be read | Nothing is written or mailed; the run exits `1`. Upgrade the server |
 | The LAPI fetch, the database setup or the configuration fails | The run exits `1` before any mail is sent |
 

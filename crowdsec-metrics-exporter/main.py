@@ -167,7 +167,7 @@ def export_events(hostname: str) -> bool:
         return False
 
     measurement = EVENTS_TABLE if METRICS_BACKEND == "questdb" else f"{hostname}_events"
-    lines, skipped = build_event_lines(alerts, measurement, host=hostname)
+    lines, skipped = build_event_lines(alerts, measurement, host=hostname, questdb=METRICS_BACKEND == "questdb")
     if skipped:
         print_error(f"{skipped} event(s) or alert(s) skipped for invalid data or lack of a usable timestamp")
         complete = False
@@ -296,6 +296,7 @@ def main() -> int:
                 alert,
                 measurement_name,
                 host=hostname if METRICS_BACKEND == "questdb" else None,
+                questdb=METRICS_BACKEND == "questdb",
             )
         )
         is not None

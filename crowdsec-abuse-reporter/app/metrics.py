@@ -12,6 +12,7 @@ QUESTDB_* settings and the same InfluxDB Line Protocol payload. InfluxDB goes
 through gillbates-influxdb-client, QuestDB through gillbates-questdb-client.
 """
 
+import re
 import shutil
 import socket
 import time
@@ -19,11 +20,13 @@ from datetime import UTC, datetime, timedelta
 from enum import IntEnum
 from pathlib import Path
 
+import httpx2
 from gillbates_influxdb_client import (
     InfluxDBClient,
     InfluxDBConfig,
     InfluxDBError,
     InfluxDBUnavailableError,
+    InfluxDBWriteError,
     RetryPolicy,
     escape_measurement,
     escape_string_field,
@@ -33,11 +36,18 @@ from gillbates_questdb_client import (
     LogSink,
     QuestDBClient,
     QuestDBConfig,
+    QuestDBConfigError,
+    QuestDBInterruptedError,
     QuestDBQueryError,
+    QuestDBWriteError,
+    RaisingQuestDBClient,
     RetentionEngine,
     RetentionPolicy,
     RetentionStatus,
     Rollup,
+    escape_questdb_measurement,
+    escape_questdb_string_field,
+    escape_questdb_tag_value,
 )
 
 from app.config import (
@@ -83,6 +93,7 @@ HOST_HOSTNAME_PATH = Path("/run/host/hostname")
 _FLUSH_BATCH_LIMIT = 5000
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
 
 # Columns that identify a report point, passed to QuestDB's
 # `DEDUP ENABLE UPSERT KEYS`. These are exactly the tag columns written by
@@ -121,7 +132,10 @@ def get_source_host() -> str:
 
 
 def _tag(value: object) -> str:
-    """Escape a tag value; a backslash line protocol cannot store becomes `/` instead of dropping the point."""
+    """Escape a tag value for the configured backend without dropping the point."""
+    if METRICS_BACKEND == "questdb":
+        # Control characters become spaces as on InfluxDB; the QuestDB helper raises on line breaks.
+        return escape_questdb_tag_value(_CONTROL_CHARS.sub(" ", str(value)))
     try:
         return escape_tag(str(value))
     except ValueError:
@@ -129,11 +143,23 @@ def _tag(value: object) -> str:
 
 
 def _measurement(value: object) -> str:
-    """Escape a measurement name with the same backslash fallback as `_tag`."""
+    """Escape a measurement name with the same rules as `_tag`."""
+    text = str(value)
+    if METRICS_BACKEND == "questdb":
+        try:
+            return escape_questdb_measurement(_CONTROL_CHARS.sub(" ", text))
+        except ValueError:
+            return escape_questdb_measurement(_CONTROL_CHARS.sub(" ", text).replace("\\", "/"))
     try:
-        return escape_measurement(str(value))
+        return escape_measurement(text)
     except ValueError:
-        return escape_measurement(str(value).replace("\\", "/"))
+        return escape_measurement(text.replace("\\", "/"))
+
+
+def _string_field(value: str) -> str:
+    if METRICS_BACKEND == "questdb":
+        return escape_questdb_string_field(_CONTROL_CHARS.sub(" ", value))
+    return escape_string_field(value)
 
 
 def format_report_line(
@@ -166,14 +192,14 @@ def format_report_line(
     tags_str = ",".join(f"{key}={_tag(value)}" for key, value in tags.items() if value)
     fields = [
         f"alert_id={int(alert_id)}i",
-        f"abuse_email={escape_string_field(str(recipient))}",
+        f"abuse_email={_string_field(str(recipient))}",
         f"processing_time={float(processing_time)}",
         # Always written, even empty: ILP creates a column lazily on its first
         # point, so a conditional field would leave `error_message` missing
         # from the table until the first failed report — and a dashboard
         # query that selects it as a plain column fails with QuestDB's
         # "Invalid column" until then.
-        f"error_message={escape_string_field(error or '')}",
+        f"error_message={_string_field(error or '')}",
     ]
 
     ts = timestamp or datetime.now(UTC)
@@ -203,7 +229,17 @@ def _influxdb_config() -> InfluxDBConfig:
     )
 
 
+# Statuses that say the data itself can never be stored.
+_REJECTED_STATUSES = frozenset({400, 413, 422})
+
+
 def send_to_influxdb(payload: str) -> bool:
+    """Write the batch; False on an outage.
+
+    Raises:
+        MetricsRejectedError: The server rejected the data for good.
+        MetricsConfigError: Credentials, target or endpoint are wrong.
+    """
     protocol = "https" if INFLUXDB_USE_HTTPS else "http"
     url = f"{protocol}://{INFLUXDB_URL}:{INFLUXDB_PORT}/api/v2/write"
     attempts = RetryPolicy().max_attempts
@@ -213,19 +249,23 @@ def send_to_influxdb(payload: str) -> bool:
 
     try:
         with InfluxDBClient(_influxdb_config(), on_retry=on_retry) as client:
-            client.write(payload)
+            # One request, so a rejection never discards lines that were not sent yet.
+            client.write(payload, batch_size=_FLUSH_BATCH_LIMIT)
     except InfluxDBUnavailableError as e:
         if e.status_code is None:
             print_error(f"Connection error to InfluxDB at {url}: {e}")
         else:
             print_error(f"InfluxDB API error: {e.status_code} - {e.body[:500]}")
         return False
+    except InfluxDBWriteError as e:
+        message = f"InfluxDB API error: {e.status_code} - {e.body[:500]}"
+        if e.retention_drop or e.status_code in _REJECTED_STATUSES:
+            raise MetricsRejectedError(message) from e
+        raise MetricsConfigError(message) from e
     except InfluxDBError as e:
-        print_error(f"InfluxDB API error: {e.status_code} - {e.body[:500]}")
-        return False
+        raise MetricsConfigError(f"InfluxDB API error: {e.status_code} - {e.body[:500]}") from e
     except ValueError as e:
-        print_error(f"Invalid InfluxDB write configuration: {e}")
-        return False
+        raise MetricsConfigError(f"Invalid InfluxDB write configuration: {e}") from e
     return True
 
 
@@ -272,14 +312,38 @@ def _error(message: str) -> None:
 _LOG = LogSink(debug=_debug, info=_info, success=_debug, warning=_warning, error=_error)
 # One attempt plus three retries, the whole backoff ladder of the client.
 _QUESTDB_WRITE_RETRIES = 3
+# Replaced by tests; None and time.sleep are the client's defaults.
+_WRITE_TRANSPORT = None
+_WRITE_SLEEP = time.sleep
 
 # One server per process: the client caches the version verdict and the table-gate results.
 _CLIENT = build_client()
 
 
 def send_to_questdb(payload: str) -> bool:
-    """Write the batch to QuestDB; retries are safe because the table passed the dedup gate."""
-    return _CLIENT.write(payload, retries=_QUESTDB_WRITE_RETRIES)
+    """Write the batch; False on an outage. Retries are safe because the table passed the dedup gate.
+
+    Raises:
+        MetricsRejectedError: The server rejected the data for good.
+        MetricsConfigError: Credentials or endpoint are wrong.
+    """
+    try:
+        with RaisingQuestDBClient(_CLIENT.config, transport=_WRITE_TRANSPORT, sleep=_WRITE_SLEEP) as client:
+            client.write(payload, retries=_QUESTDB_WRITE_RETRIES)
+    except QuestDBConfigError as e:
+        raise MetricsConfigError(f"QuestDB write rejected: {e}") from e
+    except QuestDBWriteError as e:
+        message = f"QuestDB API error: {e.status_code} - {e.body[:300]}"
+        if e.status_code in _REJECTED_STATUSES:
+            raise MetricsRejectedError(message) from e
+        if e.transient:
+            print_error(message)
+            return False
+        raise MetricsConfigError(message) from e
+    except (httpx2.HTTPError, QuestDBInterruptedError) as e:
+        print_error(f"Connection error to QuestDB: {type(e).__name__}: {e}")
+        return False
+    return True
 
 
 # Spool bounds are derived, not configured: a long outage must not fill the data volume.
@@ -371,6 +435,14 @@ class MetricsTtlError(MetricsError):
     """The batch was written and acknowledged, but QuestDB retention or rollup setup failed."""
 
 
+class MetricsRejectedError(MetricsError):
+    """The backend can never store these points; they are discarded."""
+
+
+class MetricsConfigError(MetricsError):
+    """The backend refused the write for its configuration; spooled points stay queued."""
+
+
 class MetricsLostError(MetricsError):
     """Points were neither persisted to the outbox nor accepted by the backend."""
 
@@ -397,6 +469,9 @@ def flush_points(lines: list[str] | None = None) -> bool:
 
     Returns True when metrics are disabled, nothing was pending, or the backend
     acknowledged the sent batch (rows beyond the batch limit may remain spooled).
+    Permanently rejected data is discarded and raises MetricsRejectedError; a configuration
+    error raises MetricsConfigError and keeps the rows.
+
     A False return means the points are still spooled, not lost — the caller
     decides whether a deferred batch is worth failing the run for. Raises
     MetricsLostError when the spool failed and the direct write failed too:
@@ -449,7 +524,9 @@ def _send_spooled(lines: list[str] | None, spooled: bool) -> WriteStatus:
     if not spooled:
         try:
             status = write_points(lines or [])
-        except MetricsGateError as e:
+        except MetricsRejectedError:
+            raise
+        except (MetricsGateError, MetricsConfigError) as e:
             # Not spooled and not written: the gate failure is a real loss here.
             raise MetricsLostError(
                 f"{len(lines or [])} metrics point(s) could neither be spooled nor written: {e}"
@@ -466,8 +543,12 @@ def _send_spooled(lines: list[str] | None, spooled: bool) -> WriteStatus:
         return WriteStatus.OK
 
     ids = [row_id for row_id, _ in pending]
-    # A MetricsGateError propagates from here with every row still in the outbox.
-    status = write_points([line for _, line in pending])
+    # Gate and configuration errors propagate from here with every row still in the outbox.
+    try:
+        status = write_points([line for _, line in pending])
+    except MetricsRejectedError as e:
+        ack_metric_points(max(ids))
+        raise MetricsRejectedError(f"{e}; {len(pending)} metrics point(s) discarded") from e
     if not status:
         print_warning(
             f"{len(pending)} metrics point(s) stay in the outbox and will be retried on the next run (nothing lost)",

@@ -88,7 +88,6 @@ from app.logger import (
 )
 from app.metrics import (
     MetricsError,
-    MetricsGateError,
     WriteStatus,
     ensure_questdb_version,
     flush_points,
@@ -487,7 +486,7 @@ def add_handled_subnets(
 ) -> set[tuple[int, str]]:
     """Extend the processed pairs by every pair whose subnet already has a handled report.
 
-    A subnet is reported once; it is not reported again for another address in it.
+    `handled` holds the recently reported IPs, so a subnet block expires with them.
     """
     handled_subnets = {key for ip in handled if (key := _subnet_key(ip))}
     if not handled_subnets:
@@ -994,8 +993,8 @@ def _run_metrics_snapshot(hostname: str) -> int:
         )
     try:
         status = write_points(lines, quiet=True)
-    except MetricsGateError as e:
-        # Nothing was written: the snapshot is superseded by the next one.
+    except MetricsError as e:
+        # A snapshot that was not written is superseded by the next one.
         print_error(str(e))
         return 1
     if status == WriteStatus.WRITTEN_TTL_FAILED:

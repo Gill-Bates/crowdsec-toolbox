@@ -5,8 +5,8 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 
-# InfluxDB line protocol escaping, the dedup-key-is-a-tag invariant, record-id and coordinate robustness,
-# and the transport warnings of the InfluxDB path.
+# Line protocol escaping per backend (InfluxDB unless a test says QuestDB), dedup keys as tags,
+# record-id and coordinate robustness, and the transport warnings of the InfluxDB path.
 import re
 import ssl
 
@@ -511,3 +511,32 @@ def test_non_list_events_of_any_falsiness_are_skipped_and_counted(bad_events):
 def test_alert_without_events_is_not_skipped(missing):
     alerts = [{"id": 1, "start_at": "2026-01-02T03:04:05Z", "scenario": "a/b", "events": missing}]
     assert events.build_event_lines(alerts, "m", host="h") == ([], 0)
+
+
+# -- QuestDB escaping -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("value", "tag"), [("a\\b", "a\\\\b"), ("a\\ b", "a\\\\\\ b"), ("end\\", "end\\\\")])
+def test_questdb_doubles_backslashes_in_tags_instead_of_skipping(value, tag):
+    line = format_influxdb_line_protocol({**ALERT, "scenario": value, "events_count": 7}, "t", questdb=True)
+    assert f",scenario={tag} " in line
+    assert " events_count=7," in line
+
+
+def test_questdb_lines_stay_single_lines():
+    line = format_influxdb_line_protocol(
+        {**ALERT, "as_name": "Evil\nNet", "message": "a\r\nb"}, "t", host="h\n1", questdb=True
+    )
+    assert "\n" not in line and "\r" not in line
+    assert 'message="a  b"' in line
+
+
+def test_questdb_event_keeps_a_trailing_backslash():
+    alert = {
+        "id": 1,
+        "start_at": "2026-01-02T03:04:05Z",
+        "events": [{"meta": [{"key": "target_user", "value": "x\\\ny\\"}]}],
+    }
+    lines, skipped = events.build_event_lines([alert], "t", host="h", questdb=True)
+    assert skipped == 0
+    assert "target_user=x\\\\\\ y\\\\ " in lines[0]

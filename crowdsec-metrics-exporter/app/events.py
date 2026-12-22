@@ -29,10 +29,8 @@ events from several CrowdSec instances.
 
 from typing import Any
 
-from gillbates_influxdb_client import escape_measurement, escape_string_field, escape_tag
-
 from .crowdsec import parse_record_id, short_scenario
-from .influxdb import parse_timestamp_ns
+from .influxdb import line_escapers, parse_timestamp_ns
 from .logger import print_warning
 
 # Columns that identify an event row exactly. Passed to QuestDB's
@@ -92,30 +90,32 @@ def format_event_line_protocol(
     ip: str,
     meta: dict[str, str],
     timestamp_ns: int,
+    questdb: bool = False,
 ) -> str:
     """Build a single line protocol line for one CrowdSec event."""
+    measurement_of, tag_of, string_of = line_escapers(questdb=questdb)
     # alert_id and event_seq are tags, not fields: they form the dedup key, and
     # a field would neither join the InfluxDB series identity nor be usable in
     # QuestDB's UPSERT KEYS.
     tags = {
-        "alert_id": escape_tag(str(alert_id)),
-        "event_seq": escape_tag(str(event_seq)),
-        "host": escape_tag(host),
-        "ip_address": escape_tag(ip),
-        "scenario": escape_tag(scenario),
+        "alert_id": tag_of(str(alert_id)),
+        "event_seq": tag_of(str(event_seq)),
+        "host": tag_of(host),
+        "ip_address": tag_of(ip),
+        "scenario": tag_of(scenario),
     }
     for key in _TAG_META_KEYS:
-        tags[key] = escape_tag(meta.get(key) or "")
+        tags[key] = tag_of(meta.get(key) or "")
 
     fields = {
-        "http_path": escape_string_field(meta.get(_PATH_META_KEY) or ""),
+        "http_path": string_of(meta.get(_PATH_META_KEY) or ""),
     }
 
     # Empty tags are dropped: line protocol has no representation for an empty
     # tag value, and QuestDB would reject the line.
     tags_str = ",".join(f"{k}={v}" for k, v in tags.items() if v)
     fields_str = ",".join(f"{k}={v}" for k, v in fields.items())
-    prefix = escape_measurement(measurement)
+    prefix = measurement_of(measurement)
     if tags_str:
         prefix = f"{prefix},{tags_str}"
     return f"{prefix} {fields_str} {timestamp_ns}"
@@ -126,6 +126,7 @@ def build_event_lines(
     measurement: str,
     *,
     host: str,
+    questdb: bool = False,
 ) -> tuple[list[str], int]:
     """Turn every event of every alert into line protocol.
 
@@ -138,6 +139,7 @@ def build_event_lines(
         alerts: Alert dicts from the LAPI
         measurement: Target table / measurement name
         host: Source host tag
+        questdb: Escape for QuestDB instead of InfluxDB
 
     Returns:
         (lines, skipped): one line per event, and the number of records left
@@ -198,10 +200,11 @@ def build_event_lines(
                         ip=meta.get("source_ip") or source_ip,
                         meta=meta,
                         timestamp_ns=timestamp_ns,
+                        questdb=questdb,
                     )
                 )
             except ValueError as e:
-                # A backslash before a separator cannot be stored; one bad line must not poison the batch.
+                # Unstorable value, such as an InfluxDB backslash before a separator; keep the rest of the batch.
                 print_warning(f"Skipping event {seq} of alert {alert_id}: {e}")
                 skipped += 1
     return lines, skipped

@@ -599,7 +599,7 @@
                       "spec": {
                         "queryType": "sql",
                         "format": 1,
-                        "rawSql": "SELECT timestamp AS \"Time\", status AS \"Status\", ip_address AS \"IP\",\n       scenario AS \"Scenario\", country AS \"Country\",\n       abuse_email AS \"Recipient\", as_name AS \"AS Name\",\n       alert_id AS \"Alert\", error_message AS \"Error\"\nFROM \"${table}\"\nWHERE $__timeFilter(timestamp)\n  AND coalesce(nullif(host, ''), '(unknown)') IN (${host:sqlstring})\n  AND coalesce(nullif(scenario, ''), '(unknown)') IN (${scenario:sqlstring})\n  AND coalesce(nullif(country, ''), '(unknown)') IN (${country:sqlstring})\nORDER BY timestamp DESC\nLIMIT 100;"
+                        "rawSql": "SELECT timestamp AS \"Time\", status AS \"Status\", ip_address AS \"IP\",\n       scenario AS \"Scenario\", country AS \"Country\",\n       abuse_email AS \"Recipient\", as_name AS \"AS Name\",\n       alert_id AS \"Alert\", error_message AS \"Error\"\nFROM \"${table}\"\nWHERE $__timeFilter(timestamp)\n  AND coalesce(nullif(host, ''), '(unknown)') IN (${host:sqlstring})\n  AND coalesce(nullif(scenario, ''), '(unknown)') IN (${scenario:sqlstring})\n  AND coalesce(nullif(country, ''), '(unknown)') IN (${country:sqlstring})\n  AND status IN ('sent','failed')\nORDER BY timestamp DESC\nLIMIT 100;"
                       }
                     },
                     "refId": "A",

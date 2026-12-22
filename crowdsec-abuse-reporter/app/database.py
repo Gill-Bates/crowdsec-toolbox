@@ -41,6 +41,9 @@ HANDLED_STATUSES = ("sent", "pending", "unknown_send_state")
 # excluded: only the reaper may turn it into 'unknown_send_state'.
 TOMBSTONE_STATUSES = ("sent", "unknown_send_state")
 
+# A report blocks its subnet this long; the (AlertId, IPAddress) pair stays handled for good.
+SUBNET_BLOCK_DAYS = 30
+
 _thread_local = threading.local()
 _db_initialized = False
 _init_lock = threading.Lock()
@@ -289,19 +292,23 @@ def batch_check_processed_alerts(alert_keys: list[tuple[int, str]]) -> set[tuple
 
 
 def handled_ips() -> set[str]:
-    """Return every IP with a handled report, compacted ones included.
+    """Return every IP with a report handled within SUBNET_BLOCK_DAYS, compacted ones included.
 
-    Used to treat a whole subnet as reported once any address in it was.
+    Used to treat a whole subnet as reported while any address in it was recently.
     """
     with db_read() as conn:
         cursor = conn.cursor()
         status_placeholders = ",".join("?" for _ in HANDLED_STATUSES)
         cursor.execute(
-            f"SELECT DISTINCT IPAddress FROM abuse_alerts WHERE Status IN ({status_placeholders})",
-            HANDLED_STATUSES,
+            f"SELECT DISTINCT IPAddress FROM abuse_alerts WHERE Status IN ({status_placeholders}) "
+            "AND COALESCE(UpdatedAt, CreatedAt) >= datetime('now', ?)",
+            (*HANDLED_STATUSES, f"-{SUBNET_BLOCK_DAYS} days"),
         )
         ips = {row[0] for row in cursor.fetchall()}
-        cursor.execute("SELECT DISTINCT IPAddress FROM abuse_alert_tombstones")
+        cursor.execute(
+            "SELECT DISTINCT IPAddress FROM abuse_alert_tombstones WHERE HandledAt >= datetime('now', ?)",
+            (f"-{SUBNET_BLOCK_DAYS} days",),
+        )
         ips.update(row[0] for row in cursor.fetchall())
     return ips
 

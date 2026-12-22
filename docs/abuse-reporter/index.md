@@ -12,7 +12,7 @@ reports.
    database.
 4. Emails an [X-ARF v4.2.0](https://www.x-arf.org/) report to that contact.
 5. Remembers every handled ban, so the same ban is reported **at most once** per source IP.
-   Only one address per IPv4 `/24` or IPv6 `/48` is reported; see [Delivery Guarantees](delivery.md).
+   Only one address per IPv4 `/24` or IPv6 `/48` is reported within 30 days; see [Delivery Guarantees](delivery.md).
 
 Alerts from a whitelisted ASN or network are never reported. Besides the manual
 `WHITELISTED_ASN` and `WHITELISTED_NETWORKS` lists, `AUTOWHITELIST` adds the ASN of the
@@ -52,7 +52,7 @@ each other. Their intervals come from `settings.env`; see
 | Code | Meaning |
 |---|---|
 | `0` | Normal run. Per-report DNS or send failures still exit 0. |
-| `1` | Hard failure: configuration, GeoIP cold start, database init, LAPI fetch, a database error, metrics lost (outbox and backend both failed, or undelivered points dropped by the outbox bounds), a QuestDB server that is older than 10, a QuestDB dedup gate that cannot be verified (nothing written, outbox kept), a QuestDB TTL that cannot be applied, or outbox saturation |
+| `1` | Hard failure: configuration, GeoIP cold start, database init, LAPI fetch, a database error, metrics lost (outbox and backend both failed, or undelivered points dropped by the outbox bounds), metrics data rejected for good (discarded) or a metrics write refused for configuration reasons (kept), a QuestDB server that is older than 10, a QuestDB dedup gate that cannot be verified (nothing written, outbox kept), a QuestDB TTL that cannot be applied, or outbox saturation |
 | `130` | Interrupted |
 
 The container health check reports `unhealthy` while runs keep failing; see [Health Checks](../reference/health.md).

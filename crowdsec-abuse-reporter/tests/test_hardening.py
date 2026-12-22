@@ -458,7 +458,7 @@ class DatabaseHardeningTest(unittest.TestCase):
             self.assertEqual(database.batch_check_processed_alerts([(2, "203.0.113.1")]), set())
             self.assertTrue(database.claim_alert_for_send(2, "203.0.113.1", "s"))
 
-    def test_a_subnet_is_reported_once_across_runs_and_after_compaction(self):
+    def test_a_subnet_block_expires_while_the_reported_pair_stays_handled(self):
         sibling_a, sibling_b, other = "203.0.113.7", "203.0.113.200", "198.51.100.9"
         with self._fresh_db():
             self.assertTrue(database.claim_alert_for_send(1, sibling_a, "s"))
@@ -470,13 +470,17 @@ class DatabaseHardeningTest(unittest.TestCase):
             handled = database.handled_ips()
             skipped = crowdsec_main.add_handled_subnets(keys, database.batch_check_processed_alerts(keys), handled)
             self.assertEqual(skipped, {(3, sibling_b)})
-            # Retention compacts the row into a tombstone; the subnet stays reported.
-            self._age_all(400)
-            database.cleanup_old_records(365)
+            # Compaction into a tombstone keeps the block while the report is recent.
+            self._age_all(20)
+            database.cleanup_old_records(10)
             handled = database.handled_ips()
             self.assertEqual(handled, {sibling_a})
             skipped = crowdsec_main.add_handled_subnets(keys, database.batch_check_processed_alerts(keys), handled)
             self.assertEqual(skipped, {(3, sibling_b)})
+            self._age_all(31)
+            self.assertEqual(database.handled_ips(), set())
+            self.assertEqual(database.batch_check_processed_alerts([(1, sibling_a)]), {(1, sibling_a)})
+            self.assertFalse(database.claim_alert_for_send(1, sibling_a, "s"))
 
     def test_cleanup_disabled_with_zero_retention_changes_nothing(self):
         with self._fresh_db():

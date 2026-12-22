@@ -179,11 +179,13 @@ class _QuestDbStubMixin:
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(metrics, "METRICS_BACKEND", "questdb"))
+        transport = httpx2.MockTransport(fake.handler)
         client = metrics.build_client(
-            transport=httpx2.MockTransport(fake.handler),
+            transport=transport,
             sleep=lambda _seconds: fake.on_sleep and fake.on_sleep(),
         )
         stack.enter_context(patch.object(metrics, "_CLIENT", client))
+        stack.enter_context(patch.object(metrics, "_WRITE_TRANSPORT", transport))
         stack.enter_context(patch.object(metrics, "QUESTDB_DOWNSAMPLING", self.downsampling))
         stack.enter_context(patch.object(metrics, "QUESTDB_TTL_DAYS", self.ttl_days))
         engine = metrics.RetentionEngine(
@@ -312,6 +314,25 @@ class LineProtocolTest(unittest.TestCase):
             'error_message="550 no such user" 1767225600000000007',
         )
 
+    def test_questdb_tags_keep_every_backslash(self):
+        with patch.object(metrics, "METRICS_BACKEND", "questdb"):
+            line = metrics.format_report_line(
+                "m",
+                alert_id=1,
+                ip="198.51.100.1",
+                scenario="a\\ b",
+                status="sent",
+                recipient="",
+                error=None,
+                country="",
+                as_number="",
+                as_name="trailing\\",
+                processing_time=0.1,
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        self.assertIn(",scenario=a\\\\\\ b,", line)
+        self.assertIn(",as_name=trailing\\\\ ", line)
+
     def test_backslash_in_tag_is_kept_or_replaced_never_dropped(self):
         kept = metrics.format_report_line(
             "m",
@@ -364,6 +385,7 @@ class BackendWriteTest(unittest.TestCase):
         with (
             patch.object(metrics, "METRICS_BACKEND", "questdb"),
             patch.object(metrics, "_CLIENT", client),
+            patch.object(metrics, "_WRITE_TRANSPORT", httpx2.MockTransport(handler)),
             patch.object(metrics, "ensure_questdb_version", return_value=True),
             patch.object(metrics, "ensure_questdb_table", return_value=True),
             patch.object(metrics, "apply_questdb_retention", return_value=True),
@@ -385,7 +407,11 @@ class BackendWriteTest(unittest.TestCase):
         client = metrics.QuestDBClient(
             metrics.QuestDBConfig(), transport=httpx2.MockTransport(handler), sleep=lambda _s: None
         )
-        with patch.object(metrics, "_CLIENT", client):
+        with (
+            patch.object(metrics, "_CLIENT", client),
+            patch.object(metrics, "_WRITE_TRANSPORT", httpx2.MockTransport(handler)),
+            patch.object(metrics, "_WRITE_SLEEP", lambda _s: None),
+        ):
             self.assertTrue(metrics.send_to_questdb("a"))
         self.assertEqual(len(calls), 3)
 
@@ -422,15 +448,15 @@ class BackendWriteTest(unittest.TestCase):
         self.assertEqual(seen[0].headers["Authorization"], "Token tok")
         self.assertEqual(seen[0].content, b"a 1\nb 2\n")
 
-    def test_influxdb_error_status_returns_false(self):
-        result, err, _ = self._influx(lambda _request: httpx2.Response(400, text="err"))
-        self.assertFalse(result)
-        self.assertIn("InfluxDB API error: 400 - err", err.call_args.args[0])
+    def test_influxdb_error_status_raises_by_kind(self):
+        with self.assertRaisesRegex(metrics.MetricsRejectedError, "400 - err"):
+            self._influx(lambda _request: httpx2.Response(400, text="err"))
+        with self.assertRaisesRegex(metrics.MetricsConfigError, "404 - gone"):
+            self._influx(lambda _request: httpx2.Response(404, text="gone"))
 
     def test_influxdb_non_204_success_is_not_written(self):
-        result, err, _ = self._influx(lambda _request: httpx2.Response(200, text="odd"))
-        self.assertFalse(result)
-        err.assert_called_once()
+        with self.assertRaisesRegex(metrics.MetricsConfigError, "200 - odd"):
+            self._influx(lambda _request: httpx2.Response(200, text="odd"))
 
     def test_connection_error_returns_false_after_all_retries(self):
         calls = []
@@ -467,15 +493,14 @@ class BackendWriteTest(unittest.TestCase):
             calls.append(request)
             return httpx2.Response(401, text="unauthorized")
 
-        result, err, _ = self._influx(handler)
-        self.assertFalse(result)
+        with self.assertRaisesRegex(metrics.MetricsConfigError, "401"):
+            self._influx(handler)
         self.assertEqual(len(calls), 1)
-        self.assertIn("401", err.call_args.args[0])
 
     def test_disabled_backend_sends_nothing(self):
         with (
             patch.object(metrics, "METRICS_BACKEND", "none"),
-            patch.object(metrics._CLIENT, "write") as write,
+            patch.object(metrics, "send_to_questdb") as write,
             patch.object(metrics, "send_to_influxdb") as influx,
         ):
             self.assertTrue(metrics.write_points(["a"]))
@@ -1180,6 +1205,32 @@ class QuestDbFlushGateTest(_QuestDbStubMixin, _TempDbMixin, unittest.TestCase):
         patcher = patch.object(metrics, "METRICS_ENABLED", True)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_rejected_data_is_discarded_but_a_configuration_error_keeps_it(self):
+        for backend in ("questdb", "influxdb2"):
+            for status, error, queued in (
+                (400, metrics.MetricsRejectedError, 0),
+                (401, metrics.MetricsConfigError, 1),
+                (404, metrics.MetricsConfigError, 1),
+            ):
+                with self.subTest(backend=backend, status=status):
+                    self._flush_against(backend, status, error)
+                    self.assertEqual(outbox.count_metric_points(), queued)
+                    outbox.ack_metric_points(2**62)
+
+    def _flush_against(self, backend, status, error):
+        transport = httpx2.MockTransport(lambda _request: httpx2.Response(status, text="no"))
+        real = metrics.InfluxDBClient
+        with (
+            patch.object(metrics, "METRICS_BACKEND", backend),
+            patch.object(metrics, "_WRITE_TRANSPORT", transport),
+            patch.object(metrics, "InfluxDBClient", lambda config, **kw: real(config, transport=transport, **kw)),
+            patch.object(metrics, "INFLUXDB_TOKEN", "tok"),
+            patch.object(metrics, "ensure_questdb_version", return_value=True),
+            patch.object(metrics, "ensure_questdb_table", return_value=True),
+            self.assertRaises(error),
+        ):
+            metrics.flush_points(["a 1"])
 
     def test_successful_gate_writes_and_clears_the_outbox(self):
         self.start_questdb(_FakeQuestDb())

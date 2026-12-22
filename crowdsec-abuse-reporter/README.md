@@ -26,7 +26,7 @@ Local API, enriches each source IP with GeoIP data, resolves the responsible
 abuse contact via the Abusix DNS contact database, and emails an
 [X-ARF v4.2.0](https://www.x-arf.org/) report. Every `(AlertId, IPAddress)` pair is
 recorded in SQLite, so the same ban is reported **at most once**. Only one address
-per IPv4 `/24` or IPv6 `/48` is reported.
+per IPv4 `/24` or IPv6 `/48` is reported within 30 days.
 
 The container needs no access to `/var/run/docker.sock` — it talks to the LAPI
 directly.
