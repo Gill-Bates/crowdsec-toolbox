@@ -478,7 +478,8 @@ class DatabaseHardeningTest(unittest.TestCase):
             self.assertEqual(handled, {sibling_a})
             skipped = crowdsec_main.add_handled_subnets(keys, database.batch_check_processed_alerts(keys), handled)
             self.assertEqual(skipped, {(3, sibling_b)})
-            self._age_all(31)
+            with database.db_transaction() as conn:
+                conn.execute("UPDATE abuse_alert_tombstones SET HandledAt = datetime('now', '-31 days')")
             self.assertEqual(database.handled_ips(), set())
             self.assertEqual(database.batch_check_processed_alerts([(1, sibling_a)]), {(1, sibling_a)})
             self.assertFalse(database.claim_alert_for_send(1, sibling_a, "s"))

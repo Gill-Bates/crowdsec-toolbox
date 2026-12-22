@@ -23,9 +23,12 @@ Write behaviour you will notice:
 - The InfluxDB write uses TLS 1.2 to 1.3 with the configured cipher list, sends at
   most 5000 lines per request and counts only HTTP 204 as stored. Any other answer
   fails the run.
-- A tag value with a backslash before a separator or at its end cannot be stored in
-  line protocol. The exporter skips that alert or event with a warning and exits
-  `1`. The abuse reporter replaces such a backslash with `/` and keeps the point.
+- InfluxDB cannot store a tag value with a backslash before a separator or at its
+  end. The exporter skips that alert or event with a warning and exits `1`; the
+  abuse reporter replaces such a backslash with `/` and keeps the point.
+- QuestDB stores every backslash in a tag value. A row whose tags contain a
+  backslash and that an earlier release wrote gets a second row on the next write,
+  because its key differs.
 
 ## Point schema
 

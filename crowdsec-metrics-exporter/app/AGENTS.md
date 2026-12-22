@@ -49,9 +49,9 @@ None.
   (TLS 1.2 to 1.3, `INFLUXDB_CIPHERS`); `allow_insecure=True` keeps plain HTTP and
   `INFLUXDB_VALIDATE_CERTIFICATE=false` a warning instead of a config error. Errors map to
   the log wording (`InfluxDB API error: <status> - <body>`, `SSL/TLS error`,
-  `Connection error to InfluxDB`). Escaping goes through the package's `escape_tag()` /
-  `escape_string_field()`; a backslash before a separator raises `ValueError`, which the
-  alert and event builders turn into a skipped record (run rated 1). Field values stay
+  `Connection error to InfluxDB`). `line_escapers()` picks the
+  InfluxDB or the QuestDB package helpers; on InfluxDB a backslash before a separator raises
+  `ValueError`, which the alert and event builders turn into a skipped record (run rated 1). Field values stay
   untyped (no `i` suffix) on purpose, see `../AGENTS.md`.
 - `questdb.py` binds `gillbates-questdb-client` (no TLS hardening) and only sends the payload;
   `main.py` builds it with `format_influxdb_line_protocol()` from `influxdb.py`, since ILP is
@@ -110,8 +110,8 @@ gate; a real run needs CrowdSec and the configured metrics backend reachable.
   `fetch_alerts()` / `fetch_alert_details()`); no subprocess or Docker CLI is involved.
 - Alert dicts from the LAPI are read defensively with nested
   `.get("source", {}).get(...)` chains; the upstream shape is not guaranteed.
-- Values are escaped with the package's `escape_tag()` / `escape_string_field()` (callers
-  pass `value or ""`) before they enter line protocol.
+- Values are escaped with the helpers from `line_escapers()` (callers pass `value or ""`)
+  before they enter line protocol.
 
 ## Dependencies
 
