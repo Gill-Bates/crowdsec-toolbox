@@ -186,6 +186,16 @@ class AbuseHardeningTest(unittest.TestCase):
         msg = abuse._create_mime_message(["a@example.com"], "s", "body")
         self.assertEqual(msg.get_content_type(), "text/plain")
 
+    def test_send_rejects_half_configured_credentials(self):
+        with (
+            patch.object(abuse, "SMTP_USERNAME", "user"),
+            patch.object(abuse, "SMTP_PASSWORD", ""),
+            patch.object(abuse, "print_mail_error"),
+        ):
+            ok, err = abuse.send_abuse_mail("a@example.com", "s", "b", max_retries=1)
+        self.assertFalse(ok)
+        self.assertIn("both be set", str(err))
+
 
 class AbusixHardeningTest(unittest.TestCase):
     def test_undecodable_txt_record_does_not_hide_a_later_valid_contact(self):
@@ -245,6 +255,22 @@ class AbusixHardeningTest(unittest.TestCase):
             abusix.extract_abuse_contact("203.0.113.4")
 
         mock_set_cache.assert_not_called()
+
+    def test_query_abuse_contact_dns_rejects_unusable_txt_record(self):
+        rdata = MagicMock()
+        rdata.strings = [b"not-an-address@"]
+        with (
+            patch.object(abusix._resolver, "resolve", return_value=[rdata]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertIsNone(abusix.query_abuse_contact_dns("203.0.113.5"))
+
+        rdata.strings = [b"abuse@example.com"]
+        with (
+            patch.object(abusix._resolver, "resolve", return_value=[rdata]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(abusix.query_abuse_contact_dns("203.0.113.5"), "abuse@example.com")
 
 
 class DatabaseHardeningTest(unittest.TestCase):
@@ -832,6 +858,20 @@ class CrowdsecHardeningTest(unittest.TestCase):
         self.assertEqual(decision["source"]["value"], "202.191.58.34")
         self.assertEqual(decision["context"]["source_ip"], "202.191.58.34")
 
+    def test_get_crowdsec_decisions_replaces_null_and_empty_ban_fields(self):
+        alert = {
+            "id": 5,
+            "scenario": "crowdsecurity/ssh-bf",
+            "source": {"ip": "8.8.8.8", "scope": None},
+            "decisions": [{"value": "8.8.8.8", "scenario": None, "origin": "", "scope": None}],
+        }
+        with patch.object(crowdsec, "get_crowdsec_alerts", return_value=[alert]):
+            decision = crowdsec.get_crowdsec_decisions()[0]
+        self.assertEqual(decision["scenario"], "crowdsecurity/ssh-bf")
+        self.assertEqual(decision["origin"], "crowdsec")
+        self.assertEqual(decision["scope"], "Ip")
+        self.assertEqual(decision["source"]["scope"], "Ip")
+
 
 class CrowdsecMalformedAlertTest(unittest.TestCase):
     def test_null_decisions_and_events_do_not_abort_the_run(self):
@@ -1015,11 +1055,10 @@ class DnsUtilsHardeningTest(unittest.TestCase):
         self.assertEqual(fake_resolver.nameservers, ["1.1.1.1"])
 
 
-def _import_config_with_env(name: str, value: str) -> subprocess.CompletedProcess:
-    """Import app.config in a fresh interpreter with ``name=value``."""
-    env = {**os.environ, name: value}
+def _run_python(code: str, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """Run ``code`` in a fresh interpreter, so app.config is imported from ``env`` alone."""
     return subprocess.run(
-        [sys.executable, "-c", "from app import config"],
+        [sys.executable, "-c", code],
         check=False,
         cwd=_REPO_ROOT,
         env=env,
@@ -1027,6 +1066,11 @@ def _import_config_with_env(name: str, value: str) -> subprocess.CompletedProces
         text=True,
         timeout=30,
     )
+
+
+def _import_config_with_env(name: str, value: str) -> subprocess.CompletedProcess:
+    """Import app.config in a fresh interpreter with ``name=value``."""
+    return _run_python("from app import config", {**os.environ, name: value})
 
 
 class ConfigWhitelistTest(unittest.TestCase):
@@ -1040,6 +1084,17 @@ class ConfigWhitelistTest(unittest.TestCase):
 
     def test_valid_whitelist_is_accepted(self):
         self.assertEqual(self._import_config("AS8881, 51167,").returncode, 0)
+
+    def test_normalize_asn_rejects_mixed_garbage(self):
+        self.assertEqual(config.normalize_asn("AS8881"), "8881")
+        self.assertEqual(config.normalize_asn("as8881"), "8881")
+        self.assertEqual(config.normalize_asn(" 8881 "), "8881")
+        self.assertEqual(config.normalize_asn(8881), "8881")
+        # Digit scraping would whitelist AS1234 here.
+        self.assertEqual(config.normalize_asn("AS12foo34"), "")
+        self.assertEqual(config.normalize_asn("8881, 9999"), "")
+        self.assertEqual(config.normalize_asn(""), "")
+        self.assertEqual(config.normalize_asn(None), "")
 
 
 class ConfigWhitelistedNetworksTest(unittest.TestCase):
@@ -1062,15 +1117,7 @@ class ConfigAutowhitelistTest(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "AUTOWHITELIST"}
         if value is not None:
             env["AUTOWHITELIST"] = value
-        result = subprocess.run(
-            [sys.executable, "-c", "from app import config; print(config.AUTOWHITELIST)"],
-            check=False,
-            cwd=_REPO_ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        result = _run_python("from app import config; print(config.AUTOWHITELIST)", env)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip().splitlines()[-1]
 
@@ -1088,15 +1135,7 @@ class ConfigDerivedSettingsTest(unittest.TestCase):
 
     def _config(self, expr: str, **env: str) -> subprocess.CompletedProcess:
         base = {k: v for k, v in os.environ.items() if not k.startswith(("INFLUXDB_", "QUESTDB_"))}
-        return subprocess.run(
-            [sys.executable, "-c", f"from app import config; print({expr})"],
-            check=False,
-            cwd=_REPO_ROOT,
-            env={**base, **env},
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        return _run_python(f"from app import config; print({expr})", {**base, **env})
 
     def test_leftover_tuning_variables_are_reported_once_each(self):
         names = ("CROWDSEC_LAPI_TIMEOUT", "SLEEP_BETWEEN_MAILS", "MAIL_CHUNK_SIZE", "PENDING_REAP_MINUTES")
@@ -1341,47 +1380,25 @@ class LoggerHardeningTest(unittest.TestCase):
             "a" * 17 + "...",
         )
 
+    def test_app_log_formatter_keeps_exception_traceback(self):
+        formatter = logger.LOG.formatter()
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            record = logging.LogRecord("t", logging.ERROR, __file__, 1, "failed", None, sys.exc_info())
+        rendered = formatter.format(record)
 
-class ReviewFindingsTest(unittest.TestCase):
-    """Fixes from past code reviews, kept as explicit regressions."""
+        self.assertIn("failed", rendered)
+        self.assertIn("ValueError", rendered)
+        self.assertIn("boom", rendered)
+        # Single-line invariant of the log format must survive.
+        self.assertNotIn("\n", rendered)
 
-    def test_normalize_asn_rejects_mixed_garbage(self):
-        self.assertEqual(config.normalize_asn("AS8881"), "8881")
-        self.assertEqual(config.normalize_asn("as8881"), "8881")
-        self.assertEqual(config.normalize_asn(" 8881 "), "8881")
-        self.assertEqual(config.normalize_asn(8881), "8881")
-        # Digit scraping would whitelist AS1234 here.
-        self.assertEqual(config.normalize_asn("AS12foo34"), "")
-        self.assertEqual(config.normalize_asn("8881, 9999"), "")
-        self.assertEqual(config.normalize_asn(""), "")
-        self.assertEqual(config.normalize_asn(None), "")
 
-    def test_normalize_ip_rejects_ranges_but_keeps_single_hosts(self):
-        self.assertEqual(reportbody.single_host_ip("203.0.113.5"), "203.0.113.5")
-        self.assertEqual(reportbody.single_host_ip("203.0.113.5/32"), "203.0.113.5")
-        self.assertEqual(reportbody.single_host_ip("2001:db8::1/128"), "2001:db8::1")
-        # A range must not collapse to its network address.
-        self.assertIsNone(reportbody.single_host_ip("203.0.113.0/24"))
-        self.assertIsNone(reportbody.single_host_ip("2001:db8::/48"))
-        self.assertIsNone(reportbody.single_host_ip("not-an-ip"))
-
+class MainAlertHandlingTest(unittest.TestCase):
     def test_get_alert_ip_ignores_a_top_level_value_that_is_no_address(self):
         self.assertEqual(crowdsec_main.get_alert_ip({"value": "N/A", "scope": "Ip"}), "unknown")
         self.assertEqual(crowdsec_main.get_alert_ip({"value": "not-an-ip", "scope": "Ip"}), "unknown")
-
-    def test_get_crowdsec_decisions_replaces_null_and_empty_ban_fields(self):
-        alert = {
-            "id": 5,
-            "scenario": "crowdsecurity/ssh-bf",
-            "source": {"ip": "8.8.8.8", "scope": None},
-            "decisions": [{"value": "8.8.8.8", "scenario": None, "origin": "", "scope": None}],
-        }
-        with patch.object(crowdsec, "get_crowdsec_alerts", return_value=[alert]):
-            decision = crowdsec.get_crowdsec_decisions()[0]
-        self.assertEqual(decision["scenario"], "crowdsecurity/ssh-bf")
-        self.assertEqual(decision["origin"], "crowdsec")
-        self.assertEqual(decision["scope"], "Ip")
-        self.assertEqual(decision["source"]["scope"], "Ip")
 
     def test_get_alert_ip_does_not_collapse_a_range_decision(self):
         self.assertEqual(
@@ -1396,45 +1413,6 @@ class ReviewFindingsTest(unittest.TestCase):
             crowdsec_main.get_alert_ip({"value": "203.0.113.5", "scope": "Ip"}),
             "203.0.113.5",
         )
-
-    def test_send_rejects_half_configured_credentials(self):
-        with (
-            patch.object(abuse, "SMTP_USERNAME", "user"),
-            patch.object(abuse, "SMTP_PASSWORD", ""),
-            patch.object(abuse, "print_mail_error"),
-        ):
-            ok, err = abuse.send_abuse_mail("a@example.com", "s", "b", max_retries=1)
-        self.assertFalse(ok)
-        self.assertIn("both be set", str(err))
-
-    def test_query_abuse_contact_dns_rejects_unusable_txt_record(self):
-        rdata = MagicMock()
-        rdata.strings = [b"not-an-address@"]
-        with (
-            patch.object(abusix._resolver, "resolve", return_value=[rdata]),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            self.assertIsNone(abusix.query_abuse_contact_dns("203.0.113.5"))
-
-        rdata.strings = [b"abuse@example.com"]
-        with (
-            patch.object(abusix._resolver, "resolve", return_value=[rdata]),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            self.assertEqual(abusix.query_abuse_contact_dns("203.0.113.5"), "abuse@example.com")
-
-    def test_extract_report_ip_does_not_collapse_a_range(self):
-        # The address named in the outgoing report must never be a range's
-        # network address, which usually belongs to an uninvolved party.
-        self.assertEqual(
-            reportbody._extract_report_ip({"decisions": [{"value": "203.0.113.0/24", "scope": "Range"}]}),
-            "unknown",
-        )
-        self.assertEqual(
-            reportbody._extract_report_ip({"decisions": [{"value": "203.0.113.5/32", "scope": "Ip"}]}),
-            "203.0.113.5",
-        )
-        self.assertEqual(reportbody._extract_report_ip({"source": {"ip": "203.0.113.7"}}), "203.0.113.7")
 
     def test_claim_failure_is_a_database_error_not_already_handled(self):
         with (
@@ -1462,52 +1440,8 @@ class ReviewFindingsTest(unittest.TestCase):
         self.assertEqual(crowdsec_main.get_alert_confidence({"score": "-inf"}), 1.0)
         self.assertEqual(crowdsec_main.get_alert_confidence({}), 1.0)
 
-    def test_app_log_formatter_keeps_exception_traceback(self):
-        formatter = logger.LOG.formatter()
-        try:
-            raise ValueError("boom")
-        except ValueError:
-            record = logging.LogRecord("t", logging.ERROR, __file__, 1, "failed", None, sys.exc_info())
-        rendered = formatter.format(record)
 
-        self.assertIn("failed", rendered)
-        self.assertIn("ValueError", rendered)
-        self.assertIn("boom", rendered)
-        # Single-line invariant of the log format must survive.
-        self.assertNotIn("\n", rendered)
-
-    def test_redaction_covers_secrets_inside_uris_and_query_strings(self):
-        self.assertEqual(
-            reportbody._redact_context_value("target_uri", "/reset?token=abcd&id=7"),
-            "/reset?token=%5BREDACTED%5D&id=7",
-        )
-        self.assertEqual(
-            reportbody._redact_context_value("http_args", "api_key=xyz&page=2"),
-            "api_key=%5BREDACTED%5D&page=2",
-        )
-        # A URI without sensitive parameters stays byte-identical.
-        self.assertEqual(
-            reportbody._redact_context_value("path", "/login?next=/home"),
-            "/login?next=/home",
-        )
-        # Key-based redaction still wins outright.
-        self.assertEqual(
-            reportbody._redact_context_value("authorization", "Bearer x"),
-            "[REDACTED]",
-        )
-
-    def test_decisions_for_drops_malformed_entries(self):
-        self.assertEqual(
-            reportbody._decisions_for({"decisions": [{"value": "1.2.3.4"}, "junk", None]}),
-            [{"value": "1.2.3.4"}],
-        )
-        # An all-malformed list falls back to the alert itself when it looks
-        # like a derived decision, rather than crashing the report build.
-        self.assertEqual(
-            reportbody._decisions_for({"decisions": ["junk"], "value": "1.2.3.4"}),
-            [{"decisions": ["junk"], "value": "1.2.3.4"}],
-        )
-
+class GeoipBindingTest(unittest.TestCase):
     def test_geoip_adapter_binds_app_settings_and_delegates(self):
         cfg = geoip._geo.config
         self.assertEqual(cfg.directory, config.GEOIP_DIR)
@@ -1524,6 +1458,8 @@ class ReviewFindingsTest(unittest.TestCase):
         lookup.assert_called_once_with("8.8.8.8")
         providers.assert_called_once_with({"1"})
 
+
+class ContainerFilesTest(unittest.TestCase):
     def test_entrypoint_hardcodes_data_dir(self):
         content = _ENTRYPOINT.read_text(encoding="utf-8")
         self.assertIn('DATA_DIR="/data"', content)
@@ -1865,6 +1801,60 @@ class ReportBodyHardeningTest(unittest.TestCase):
         }
 
         self.assertEqual(len(set(value_columns.values())), 1)
+
+    def test_normalize_ip_rejects_ranges_but_keeps_single_hosts(self):
+        self.assertEqual(reportbody.single_host_ip("203.0.113.5"), "203.0.113.5")
+        self.assertEqual(reportbody.single_host_ip("203.0.113.5/32"), "203.0.113.5")
+        self.assertEqual(reportbody.single_host_ip("2001:db8::1/128"), "2001:db8::1")
+        # A range must not collapse to its network address.
+        self.assertIsNone(reportbody.single_host_ip("203.0.113.0/24"))
+        self.assertIsNone(reportbody.single_host_ip("2001:db8::/48"))
+        self.assertIsNone(reportbody.single_host_ip("not-an-ip"))
+
+    def test_extract_report_ip_does_not_collapse_a_range(self):
+        # The address named in the outgoing report must never be a range's
+        # network address, which usually belongs to an uninvolved party.
+        self.assertEqual(
+            reportbody._extract_report_ip({"decisions": [{"value": "203.0.113.0/24", "scope": "Range"}]}),
+            "unknown",
+        )
+        self.assertEqual(
+            reportbody._extract_report_ip({"decisions": [{"value": "203.0.113.5/32", "scope": "Ip"}]}),
+            "203.0.113.5",
+        )
+        self.assertEqual(reportbody._extract_report_ip({"source": {"ip": "203.0.113.7"}}), "203.0.113.7")
+
+    def test_redaction_covers_secrets_inside_uris_and_query_strings(self):
+        self.assertEqual(
+            reportbody._redact_context_value("target_uri", "/reset?token=abcd&id=7"),
+            "/reset?token=%5BREDACTED%5D&id=7",
+        )
+        self.assertEqual(
+            reportbody._redact_context_value("http_args", "api_key=xyz&page=2"),
+            "api_key=%5BREDACTED%5D&page=2",
+        )
+        # A URI without sensitive parameters stays byte-identical.
+        self.assertEqual(
+            reportbody._redact_context_value("path", "/login?next=/home"),
+            "/login?next=/home",
+        )
+        # Key-based redaction still wins outright.
+        self.assertEqual(
+            reportbody._redact_context_value("authorization", "Bearer x"),
+            "[REDACTED]",
+        )
+
+    def test_decisions_for_drops_malformed_entries(self):
+        self.assertEqual(
+            reportbody._decisions_for({"decisions": [{"value": "1.2.3.4"}, "junk", None]}),
+            [{"value": "1.2.3.4"}],
+        )
+        # An all-malformed list falls back to the alert itself when it looks
+        # like a derived decision, rather than crashing the report build.
+        self.assertEqual(
+            reportbody._decisions_for({"decisions": ["junk"], "value": "1.2.3.4"}),
+            [{"decisions": ["junk"], "value": "1.2.3.4"}],
+        )
 
 
 class HeartbeatHardeningTest(unittest.TestCase):

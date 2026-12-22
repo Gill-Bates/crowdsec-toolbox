@@ -12,9 +12,9 @@ coverage.
 ## Key Files
 | File | Description |
 |------|-------------|
-| `test_hardening.py` | 145 tests, the main suite; one class per app module it covers directly, plus `ReviewFindingsTest` and entrypoint/Dockerfile checks |
-| `test_main.py` | 52 tests for `app.main` helpers (IP/ID/confidence extraction, dedup, stats), the `AUTOWHITELIST` behaviour of `app/autowhitelist.py` and `WhitelistAsnTableOrderTest` (startup call order); see the class table below |
-| `test_metrics.py` | 101 tests for `app.metrics` and its `main.py` integration: line protocol, backend writes, the QuestDB version and dedup gates and TTL against a fake `/exec`, the metrics outbox, and the control-data-only property of SQLite in metrics mode |
+| `test_hardening.py` | 146 tests, the main suite; one class per app module it covers directly, plus entrypoint/Dockerfile checks |
+| `test_main.py` | 55 tests for `app.main` helpers (IP/ID/confidence extraction, dedup, stats), the `AUTOWHITELIST` behaviour of `app/autowhitelist.py` and `WhitelistAsnTableOrderTest` (startup call order); see the class table below |
+| `test_metrics.py` | 106 tests for `app.metrics` and its `main.py` integration: line protocol, backend writes, the QuestDB version and dedup gates and TTL against a fake `/exec`, the metrics outbox, and the control-data-only property of SQLite in metrics mode |
 | `test_adaptive.py` | 13 tests: bounds and direction of the derived runtime values (`app/adaptive.py`): LAPI timeout, detail cap, pacing, reap age, retention fallback and the backend URL parser |
 | `test_banner.py` | 2 tests: the version/metadata line is centred within the visual width of the banner; the release notice of this repository follows the banner (`gillbates_github_release_checker.version_notice` patched) |
 
@@ -57,7 +57,9 @@ coverage.
 | `ConfigSmtpSenderTest` | A non-address `SMTP_SENDER` (empty, `Name <addr>`, no domain) stops startup (subprocess import) |
 | `DnsUtilsHardeningTest` | Resolver selection |
 | `LoggerHardeningTest` | Tagging, TTY colour handling, control-character sanitising |
-| `ReviewFindingsTest` | Fixes from past code reviews, kept as explicit regressions — the largest class (20 tests); also the only coverage of `config.normalize_asn`, the claim failure path, and the entrypoint/Dockerfile text assertions, and the GeoIP adapter binding (`GEOIP_DIR`, user agent, delegation to the package) |
+| `MainAlertHandlingTest` | `main.py` IP and confidence extraction and the claim failure path |
+| `GeoipBindingTest` | GeoIP adapter binding (`GEOIP_DIR`, user agent, delegation to the package) |
+| `ContainerFilesTest` | Text assertions on `entrypoint.sh` and the Dockerfile |
 | `ReportBodyHardeningTest` | Body/X-ARF rendering, redaction, malformed input, line wrapping, and conformance of generated reports to the vendored XARF v4.2.0 schemas (`tests/fixtures/xarf-v4.2.0/`, needs the `jsonschema` dev dependency) |
 | `HeartbeatHardeningTest` | LAPI probe and heartbeat-file update semantics |
 | `EntrypointHardeningTest` | Asserts against `docker/entrypoint.sh` — partly executes it |
@@ -80,19 +82,19 @@ coverage.
   `docker/entrypoint.sh` as text; the jitter validation tests execute a temporary
   copy with isolated data/runtime paths and stub `id`, `python` and `sleep`, so
   they do not require the image's `gosu` binary or `app` user.
-- New findings from a code review belong in `ReviewFindingsTest` with a comment
-  naming the property being protected, matching the existing style.
+- New regression tests go into the class that owns the contract, with a comment
+  naming the property being protected.
 
 ### Testing Requirements
 ```bash
 cd crowdsec-abuse-reporter && python -m pytest          # full suite
 python -m pytest tests/test_hardening.py -k Database -q   # one area
 ```
-`pytest --collect-only -q` lists 313 tests across the five files above (counts per file: `test_hardening.py` 145, `test_main.py` 52, `test_metrics.py` 101, `test_adaptive.py` 13, `test_banner.py` 2).
+`pytest --collect-only -q` lists 323 tests across the five files above (counts per file: `test_hardening.py` 146, `test_main.py` 55, `test_metrics.py` 106, `test_adaptive.py` 13, `test_banner.py` 2).
 
 Known gap: `reap_stale_pending()` is covered only inside the retention tests,
 and the claim/finalize protocol mainly by
-`ReviewFindingsTest.test_claim_failure_is_a_database_error_not_already_handled`
+`MainAlertHandlingTest.test_claim_failure_is_a_database_error_not_already_handled`
 plus the `DatabaseHardeningTest` retention tests. Treat changes to the reaper as
 thinly guarded.
 

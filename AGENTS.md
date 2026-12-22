@@ -35,9 +35,9 @@ path, and shares no application code with its siblings. Each tool has its own
   `crowdsec-metrics-exporter/pyproject.toml` and `docs/pyproject.toml` (the Zensical
   toolchain). Do not add a root `pyproject.toml` or per-tool `requirements.txt`;
   CI rejects both. Code shared between the tools is never imported across tool
-  directories: either it is duplicated on purpose (`banner.py` and the QuestDB
-  downsampling definitions in `config.py`, kept in sync by
-  `.github/scripts/test_shared_code.py`), or it lives in a package of the private
+  directories: either it is duplicated on purpose (`banner.py`, the QuestDB
+  downsampling profiles, the LAPI auth hint and the QuestDB table and retention setup, kept in
+  sync by `.github/scripts/test_shared_code.py`), or it lives in a package of the private
   `Gill-Bates/python-libraries` repository:
 
   | Package | Path in `python-libraries` | Used by |

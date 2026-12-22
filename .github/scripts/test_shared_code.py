@@ -6,7 +6,7 @@
 
 """Fail when the deliberately duplicated code of the two tools drifts apart.
 
-Compare the banner and downsampling definitions by AST to catch behavior drift
+Compare the definitions listed in SHARED by AST to catch behavior drift
 independently of comments, formatting and docstrings.
 """
 
@@ -26,6 +26,8 @@ SHARED = (
         "config.py",
         ("QUESTDB_DOWNSAMPLING_PROFILES",),
     ),
+    ("crowdsec.py", "crowdsec.py", ("_format_lapi_auth_hint",)),
+    ("metrics.py", "questdb.py", ("ensure_questdb_table", "_execute_retention")),
 )
 
 

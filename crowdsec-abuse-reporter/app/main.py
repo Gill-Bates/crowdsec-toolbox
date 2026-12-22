@@ -1271,7 +1271,6 @@ def _run(started_at: str) -> int:
                         except (OSError, TypeError, ValueError) as e:
                             stats.metrics_errors += 1
                             print_error(f"Alert {result.alert_id or 0}: Failed to build metrics point: {e}")
-                    # Update statistics for real-time display
                     if result.success and result.recipient:
                         mails_sent_details.append((result.alert_id, result.ip, result.scenario, result.recipient))
                         stats.mails_sent += 1

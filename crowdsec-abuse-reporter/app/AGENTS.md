@@ -111,7 +111,7 @@ cd crowdsec-abuse-reporter && python -m pytest
 `test_metrics.py`, `main.py` mainly in `test_main.py`, and `banner.py` in
 `test_banner.py` (which also covers the release notice wiring); `version.py` has no dedicated test. `config.py` is covered by
 the surrounding configuration tests, including `normalize_asn`; `geoip.py` is only the adapter, checked by one
-test in `ReviewFindingsTest`, while download, verification and lookup are covered by the
+test in `GeoipBindingTest`, while download, verification and lookup are covered by the
 `gillbates-geoip` package suite. A behavioural change to the claim/finalize protocol,
 the reaper, or report rendering needs a matching test
 there.
@@ -147,4 +147,4 @@ there.
 - **Log layout.** `logger.py` renders `<UTC time> | LEVEL | <source> | message` on a single line (see `docs/reference/log-format.md`); WARNING and above go to stderr, colour only on a TTY with `NO_COLOR` unset. Do not add emoji or multi-line output.
 
 ### Code shared with the exporter
-`banner.py` (`print_banner`) and the QuestDB downsampling constants in `config.py` are deliberate copies of the sibling tool's code, never imports. The QuestDB client (`/exec` retries, dedup gate, version check, TTL, rollup retention) is no longer copied: it comes from the external `gillbates-questdb-client` package and `app/metrics.py` only binds it to the tool's settings and log helpers. Change one copy only together with the other: `.github/scripts/test_shared_code.py` compares them by AST and fails on drift.
+`banner.py` (`print_banner`), the QuestDB downsampling constants in `config.py`, `_format_lapi_auth_hint` and the bindings `ensure_questdb_table` and `_execute_retention` are deliberate copies of the sibling tool's code, never imports. The QuestDB client (`/exec` retries, dedup gate, version check, TTL, rollup retention) is no longer copied: it comes from the external `gillbates-questdb-client` package and `app/metrics.py` only binds it to the tool's settings and log helpers. Change one copy only together with the other: `.github/scripts/test_shared_code.py` compares them by AST and fails on drift.
