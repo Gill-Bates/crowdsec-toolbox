@@ -19,8 +19,8 @@ dependencies = [
     "gillbates-questdb-client @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-questdb-client-v0.21.0#subdirectory=packages/questdb-client",
     "gillbates-shutdown-handler @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-shutdown-handler-v0.15.1#subdirectory=packages/shutdown-handler",
     "gillbates-smtp-client @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-smtp-client-v0.14.0#subdirectory=packages/smtp-client",
-    "gillbates-sqlite-toolkit @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-sqlite-toolkit-v0.5.0#subdirectory=packages/sqlite-toolkit",
-    "gillbates-tsdb-sqlite @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-tsdb-sqlite-v0.2.1#subdirectory=packages/tsdb-sqlite",
+    "gillbates-sqlite-toolkit @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-sqlite-toolkit-v0.6.0#subdirectory=packages/sqlite-toolkit",
+    "gillbates-tsdb-sqlite @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-tsdb-sqlite-v0.2.2#subdirectory=packages/tsdb-sqlite",
 ]
 
 [dependency-groups]

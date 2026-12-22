@@ -67,7 +67,8 @@ path, and shares no application code with its siblings. Each tool has its own
   (`check` job, `release.yml`) run `verify` first, then `stage_wheels.py` copies one tool's own wheels
   into a fresh directory: that is the named context `wheels` of its image build and what the tests
   install. Public dependencies come from `uv export --frozen` (`--require-hashes --only-binary :all:`),
-  the wheels as files, then `pip check`; uv is pinned to 0.14.0 and is not in the images. The runtime
+  the wheels as files, then `pip check`. `check_lock.py` compares each lock with its manifest offline,
+  because `uv lock --check` needs access to the private repository; uv is pinned to 0.14.0 and is not in the images. The runtime
   stage holds no uv, git, compiler or token and checks its wheels against its own lock; `release.yml`
   records the image ID after the build and runs the smoke test and the `tree` and `imports` checks on
   that ID. Use the same library release in both tools when they

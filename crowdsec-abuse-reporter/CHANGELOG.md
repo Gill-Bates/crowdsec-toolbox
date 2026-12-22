@@ -1,3 +1,7 @@
+## [Unreleased]
+
+- `Changed` **Breaking:** An existing `metrics-outbox.db` is rejected and not migrated. Before the first start, stop the reporter and delete `metrics-outbox.db` with its `-wal` and `-shm` files. Metrics points still waiting in it are lost. Keep `abuse_alerts.db`.
+
 ## [1.2.0] - 2026-12-21
 
 - `Changed` **Breaking:** Export the settings as environment variables before starting the reporter directly. `SETTINGS_PATH` is removed. Docker Compose still loads `settings.env`.

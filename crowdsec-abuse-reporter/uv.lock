@@ -186,7 +186,7 @@ wheels = [
 
 [[package]]
 name = "crowdsec-abuse-reporter"
-version = "1.2.0"
+version = "1.2.1"
 source = { virtual = "." }
 dependencies = [
     { name = "gillbates-crowdsec-lapi-client" },
@@ -224,8 +224,8 @@ requires-dist = [
     { name = "gillbates-questdb-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fquestdb-client&rev=gillbates-questdb-client-v0.21.0" },
     { name = "gillbates-shutdown-handler", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fshutdown-handler&rev=gillbates-shutdown-handler-v0.15.1" },
     { name = "gillbates-smtp-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsmtp-client&rev=gillbates-smtp-client-v0.14.0" },
-    { name = "gillbates-sqlite-toolkit", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsqlite-toolkit&rev=gillbates-sqlite-toolkit-v0.5.0" },
-    { name = "gillbates-tsdb-sqlite", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Ftsdb-sqlite&rev=gillbates-tsdb-sqlite-v0.2.1" },
+    { name = "gillbates-sqlite-toolkit", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsqlite-toolkit&rev=gillbates-sqlite-toolkit-v0.6.0" },
+    { name = "gillbates-tsdb-sqlite", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Ftsdb-sqlite&rev=gillbates-tsdb-sqlite-v0.2.2" },
 ]
 
 [package.metadata.requires-dev]
@@ -360,13 +360,13 @@ source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirector
 
 [[package]]
 name = "gillbates-sqlite-toolkit"
-version = "0.5.0"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsqlite-toolkit&rev=gillbates-sqlite-toolkit-v0.5.0#2c868aad2182604f62067aa24b7c1756f6b24e28" }
+version = "0.6.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsqlite-toolkit&rev=gillbates-sqlite-toolkit-v0.6.0#64f7539d2d11edd61145b1177b536105b739ad8e" }
 
 [[package]]
 name = "gillbates-tsdb-sqlite"
-version = "0.2.1"
-source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Ftsdb-sqlite&rev=gillbates-tsdb-sqlite-v0.2.1#da7507a5c0dbaf66ae6a2b801f21678c0ff34aac" }
+version = "0.2.2"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Ftsdb-sqlite&rev=gillbates-tsdb-sqlite-v0.2.2#bea0df044907146c123e84f64ef985445e2f8ba7" }
 dependencies = [
     { name = "gillbates-sqlite-toolkit" },
 ]

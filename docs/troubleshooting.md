@@ -152,6 +152,23 @@ container address. See
 
 ## Metrics backends
 
+### The metrics outbox is rejected after an upgrade
+
+The log reports `migration 1 was modified after it was applied` for the metrics
+outbox, and the run exits `1`. The outbox was created by release 1.2.0
+and is not migrated. Stop the reporter and delete it before the first start of
+the new version:
+
+```bash
+sudo rm -f docker/data/metrics-outbox.db docker/data/metrics-outbox.db-wal docker/data/metrics-outbox.db-shm
+```
+
+On a host installation, the three files sit next to `ABUSE_DB_PATH`. Points still
+waiting in the outbox are lost.
+
+!!! danger "Keep `abuse_alerts.db`"
+    It is the only record of what has already been reported.
+
 ### Points could not be written to the backend
 
 For the **abuse reporter** nothing is lost: the points were spooled to SQLite

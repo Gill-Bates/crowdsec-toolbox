@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import check_lock
 import private_wheels
 import stage_wheels
 
@@ -37,6 +38,24 @@ class RepositoryPinsTest(unittest.TestCase):
         self.assertTrue(private_wheels.expected_distributions(locks, "gillbates-"))
         for tool in TOOLS:
             private_wheels.requirements(ROOT / tool / "uv.lock", ROOT / tool / "pyproject.toml", "gillbates-")
+
+    def test_offline_lock_check_accepts_the_locks_and_rejects_a_changed_manifest(self):
+        for tool in TOOLS:
+            self.assertEqual(check_lock.check(ROOT / tool), [], tool)
+        manifest = (ROOT / TOOLS[0] / "pyproject.toml").read_text()
+        changes = {
+            "public pin": ('"pytest==', '"pytest==0'),
+            "git tag": ("@gillbates-logging-v", "@gillbates-logging-v9"),
+            "version": ('version = "', 'version = "9'),
+            "added dependency": ("dev = [\n", 'dev = [\n    "added==1.0",\n'),
+            "unsupported shape": ('"pytest==', '"pytest>='),
+        }
+        for label, (old, new) in changes.items():
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="check-lock-test-") as temp:
+                self.assertIn(old, manifest)
+                (Path(temp) / "pyproject.toml").write_text(manifest.replace(old, new, 1))
+                (Path(temp) / "uv.lock").write_bytes((ROOT / TOOLS[0] / "uv.lock").read_bytes())
+                self.assertEqual(check_lock.main([temp]), 1)
 
     def test_wheel_build_requirements_are_pinned_hashed_and_wired(self):
         reqs_path = ROOT / ".github/docker/wheel-build-requirements.txt"

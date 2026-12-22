@@ -365,7 +365,7 @@ jobs:
           version: "0.14.0"
           enable-cache: false
 
-      # Token-free: a lock that satisfies its pyproject.toml needs no git access, a stale one fails.
+      # Token-free: check_lock.py compares each lock with its pyproject.toml offline, a stale one fails.
       # The public requirements come from the locks with hashes (wheels only); the artifact is verified
       # on the runner, then each tool's own wheels are staged and installed as files.
       - name: Install dependencies
@@ -375,9 +375,9 @@ jobs:
         run: |
           set -euo pipefail
           read -ra projects <<< "$TOOLS"
+          python .github/scripts/check_lock.py "${projects[@]}"
           locks=()
           for project in "${projects[@]}"; do
-            (cd "$project" && uv lock --check)
             locks+=(--lock "${project}/uv.lock")
           done
           python .github/scripts/private_wheels.py "${locks[@]}" verify "$ARTIFACT_DIR" > /dev/null
