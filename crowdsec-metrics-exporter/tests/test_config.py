@@ -214,14 +214,30 @@ def test_url_with_unusable_parts_aborts(url):
 
 @pytest.mark.parametrize("ttl", ["12h", "23h", "1h"])
 def test_questdb_ttl_below_one_day_aborts_instead_of_lifting_retention(ttl):
-    result = _import_config({"INFLUXDB_TOKEN": "x", "QUESTDB_TTL": ttl}, names="QUESTDB_TTL_DAYS")
+    result = _import_config({"METRICS_BACKEND": "questdb", "QUESTDB_TTL": ttl}, names="QUESTDB_TTL_DAYS")
     assert result.returncode != 0
     assert "QUESTDB_TTL must be 0 or at least 1d" in result.stderr
 
 
+@pytest.mark.parametrize("ttl", ["bogus", "12h"])
+def test_invalid_questdb_ttl_is_ignored_for_influxdb_backend(ttl):
+    result = _import_config(
+        {"METRICS_BACKEND": "influxdb2", "INFLUXDB_TOKEN": "x", "QUESTDB_TTL": ttl},
+        names="QUESTDB_TTL QUESTDB_TTL_DAYS",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "None|None"
+
+
+def test_bogus_questdb_ttl_aborts_for_questdb_backend():
+    result = _import_config({"METRICS_BACKEND": "questdb", "QUESTDB_TTL": "bogus"}, names="QUESTDB_TTL_DAYS")
+    assert result.returncode != 0
+    assert "QUESTDB_TTL" in result.stderr
+
+
 @pytest.mark.parametrize(("ttl", "days"), [("0", "None"), ("0d", "None"), ("24h", "1"), ("365d", "365")])
 def test_questdb_ttl_of_zero_or_whole_days_is_accepted(ttl, days):
-    result = _import_config({"INFLUXDB_TOKEN": "x", "QUESTDB_TTL": ttl}, names="QUESTDB_TTL_DAYS")
+    result = _import_config({"METRICS_BACKEND": "questdb", "QUESTDB_TTL": ttl}, names="QUESTDB_TTL_DAYS")
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == days
 
@@ -280,7 +296,7 @@ def test_setting_check_module_warns_on_stderr_in_the_log_layout():
             "INFLUXDB_ORGANIZATION INFLUXDB_BUCKET",
             "myOrg|crowdsec",
         ),
-        ({"QUESTDB_TTL": ""}, "QUESTDB_TTL_DAYS", "365"),
+        ({"METRICS_BACKEND": "questdb", "QUESTDB_TTL": ""}, "QUESTDB_TTL_DAYS", "365"),
     ],
 )
 def test_empty_settings_use_their_defaults(env, names, expected):

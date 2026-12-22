@@ -59,7 +59,7 @@ migrated.
 | `QUESTDB_URL` | `localhost` | `http://` or `https://` URL with an optional port, such as `http://questdb.example.com:9000`; the port defaults to 443 (`https`) or 80 (`http`) |
 | `QUESTDB_VALIDATE_CERTIFICATE` | `true` | Validate the TLS certificate |
 | `QUESTDB_TABLE` | `crowdsec` | Table written to |
-| `QUESTDB_TTL` | `365d` | Retention applied after each write; `0` disables. If it cannot be set, the run exits `1` (data kept, not sent again) |
+| `QUESTDB_TTL` | `365d` | Validated and applied only when `METRICS_BACKEND=questdb`; `0` disables. If it cannot be set, the run exits `1` (data kept, not sent again) |
 | `QUESTDB_DOWNSAMPLING` | — | Downsampling profile for the alert table: empty (off), `low`, `medium` or `high`; any other value aborts at startup |
 | `QUESTDB_TOKEN` | — | Bearer token; takes precedence over username/password |
 | `QUESTDB_USERNAME` / `QUESTDB_PASSWORD` | — | HTTP basic auth, used only when `QUESTDB_TOKEN` is unset |
@@ -71,8 +71,9 @@ migrated.
     `INFLUXDB_USE_HTTPS` (default `true`). These three-variable forms are deprecated
     and logged; with a scheme in the URL they are ignored.
 
-`QUESTDB_TTL` accepts values such as `365d`, `12w`, `6M`, `1y` or `48h`, and is
-applied with `ALTER TABLE ... SET TTL` after every successful write.
+When `METRICS_BACKEND=questdb`, `QUESTDB_TTL` accepts values such as `365d`,
+`12w`, `6M`, `1y` or `48h`, and is applied with `ALTER TABLE ... SET TTL` after
+every successful write.
 
 `QUESTDB_DOWNSAMPLING` trades per-IP detail for a smaller long-term history. See
 [Retention and downsampling](../reference/metrics-backends.md#retention) for what

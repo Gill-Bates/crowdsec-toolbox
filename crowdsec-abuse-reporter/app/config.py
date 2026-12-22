@@ -282,15 +282,19 @@ QUESTDB_PASSWORD = os.getenv("QUESTDB_PASSWORD", "")
 
 # Total retention, set as TTL on the QuestDB table (and on the rollup view when
 # downsampling is on) after each write. Default 365d; "0" lifts the TTLs.
-_QUESTDB_TTL_RAW = os.getenv("QUESTDB_TTL", "").strip() or "365d"
-try:
-    QUESTDB_TTL = parse_ttl(_QUESTDB_TTL_RAW)
-    QUESTDB_TTL_DAYS = ttl_days(_QUESTDB_TTL_RAW)
-    # Retention is applied in whole days; a shorter TTL would silently lift it.
-    if QUESTDB_TTL is not None and not QUESTDB_TTL_DAYS:
-        _fail_clean(f"QUESTDB_TTL must be 0 or at least 1d, got {_QUESTDB_TTL_RAW!r}")
-except ValueError as _e:
-    _fail_clean(str(_e))
+if METRICS_BACKEND == "questdb":
+    _QUESTDB_TTL_RAW = os.getenv("QUESTDB_TTL", "").strip() or "365d"
+    try:
+        QUESTDB_TTL = parse_ttl(_QUESTDB_TTL_RAW)
+        QUESTDB_TTL_DAYS = ttl_days(_QUESTDB_TTL_RAW)
+        # Retention is applied in whole days; a shorter TTL would silently lift it.
+        if QUESTDB_TTL is not None and not QUESTDB_TTL_DAYS:
+            _fail_clean(f"QUESTDB_TTL must be 0 or at least 1d, got {_QUESTDB_TTL_RAW!r}")
+    except ValueError as _e:
+        _fail_clean(str(_e))
+else:
+    QUESTDB_TTL = None
+    QUESTDB_TTL_DAYS = None
 
 
 # Row retention follows the QuestDB TTL when no explicit value is set; 0 disables cleanup.

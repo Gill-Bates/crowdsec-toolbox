@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from gillbates_shutdown_handler import SignalFlag
-from gillbates_smtp_client import MAX_DELAY
+from gillbates_smtp_client import MAX_DELAY, sanitize_header
 
 from app.abuse import BACKOFF_FACTOR, MAX_RETRIES, RETRY_DELAY, SMTP_TIMEOUT, UncertainSendError, send_abuse_mail
 from app.abuse import split_recipients as _split_abuse_contacts
@@ -575,8 +575,7 @@ def deduplicate_and_filter_alerts(
 
 def sanitize_header_value(value: object) -> str:
     """Normalize header components to a single safe line."""
-    sanitized = " ".join(str(value).splitlines()).strip()
-    return sanitized or "unknown"
+    return sanitize_header(value) or "unknown"
 
 
 def send_abuse_report(alert: dict, recipient: str, hostname: str) -> tuple[bool, str | None]:

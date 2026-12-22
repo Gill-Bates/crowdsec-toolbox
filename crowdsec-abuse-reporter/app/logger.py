@@ -5,8 +5,6 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 
-import re
-
 from gillbates_logging import LineLog
 
 # Tool-specific level colours and level-column values on top of the package defaults.
@@ -110,20 +108,6 @@ def print_mail_sent(recipient: str, alert_id: int | None = None, processing_time
 
 def print_mail_error(recipient: str | None, error_msg: str, alert_id: int | None = None) -> None:
     """Print mail sending error."""
-    if "SMTP error:" in error_msg:
-        error_msg = error_msg.replace("SMTP error:", "").strip()
-
-    # Extract individual errors for multiple recipients
-    if "Invalid RCPT TO address" in error_msg:
-        error_msg = "Invalid recipient address"
-    elif "{" in error_msg and "}" in error_msg:
-        # Handle SMTP error dictionary format
-        error_match = re.search(r"\{[^}]+\}", error_msg)
-        if error_match:
-            failed_count = error_match.group(0).count("Invalid RCPT TO")
-            if failed_count > 0:
-                error_msg = f"{failed_count} invalid recipient(s)"
-
     # The shared client's sink has no recipient for connection-level errors.
     recipients = split_recipients(recipient) if recipient else []
     recipient_display = format_recipients_display(recipients, 30)

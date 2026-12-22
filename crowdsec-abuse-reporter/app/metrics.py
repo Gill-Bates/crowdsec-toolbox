@@ -12,6 +12,7 @@ QUESTDB_* settings and the same InfluxDB Line Protocol payload. InfluxDB goes
 through gillbates-influxdb-client, QuestDB through gillbates-questdb-client.
 """
 
+import math
 import re
 import shutil
 import socket
@@ -190,10 +191,13 @@ def format_report_line(
     if host:
         tags["host"] = host
     tags_str = ",".join(f"{key}={_tag(value)}" for key, value in tags.items() if value)
+    elapsed = float(processing_time)
+    if not math.isfinite(elapsed):
+        raise ValueError(f"processing_time must be finite, got {elapsed!r}")
     fields = [
         f"alert_id={int(alert_id)}i",
         f"abuse_email={_string_field(str(recipient))}",
-        f"processing_time={float(processing_time)}",
+        f"processing_time={elapsed}",
         # Always written, even empty: ILP creates a column lazily on its first
         # point, so a conditional field would leave `error_message` missing
         # from the table until the first failed report — and a dashboard

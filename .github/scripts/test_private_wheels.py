@@ -38,6 +38,34 @@ class RepositoryPinsTest(unittest.TestCase):
         for tool in TOOLS:
             private_wheels.requirements(ROOT / tool / "uv.lock", ROOT / tool / "pyproject.toml", "gillbates-")
 
+    def test_wheel_build_requirements_are_pinned_hashed_and_wired(self):
+        reqs_path = ROOT / ".github/docker/wheel-build-requirements.txt"
+        dockerignore = (ROOT / ".github/docker/Dockerfile.wheels.dockerignore").read_text()
+        dockerfile = (ROOT / ".github/docker/Dockerfile.wheels").read_text()
+
+        # Fold backslash line continuations so each requirement and its hashes sit on one line.
+        logical_lines = re.sub(r"\\\n\s*", " ", reqs_path.read_text()).splitlines()
+        entries: dict[str, list[str]] = {}
+        for raw in logical_lines:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            self.assertRegex(parts[0], r"^[A-Za-z0-9._-]+==[^=]+$", line)
+            hashes = [part for part in parts[1:] if part.startswith("--hash=sha256:")]
+            self.assertTrue(hashes, f"missing --hash=sha256: for {parts[0]}")
+            self.assertEqual(len(hashes), len(parts) - 1, f"unexpected token in {line}")
+            for entry in hashes:
+                self.assertRegex(entry, r"^--hash=sha256:[0-9a-f]{64}$", line)
+            name = parts[0].split("==", 1)[0].lower()
+            entries[name] = hashes
+
+        self.assertTrue({"setuptools", "wheel", "cython", "mypy"}.issubset(entries))
+        self.assertIn("!.github/docker/wheel-build-requirements.txt", dockerignore.splitlines())
+        self.assertIn("--require-hashes", dockerfile)
+        self.assertIn("--no-build-isolation", dockerfile)
+        self.assertIn("/ctx/.github/docker/wheel-build-requirements.txt", dockerfile)
+
 
 class StageWheelsTest(unittest.TestCase):
     def setUp(self):

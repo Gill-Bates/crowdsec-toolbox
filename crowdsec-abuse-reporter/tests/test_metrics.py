@@ -366,6 +366,23 @@ class LineProtocolTest(unittest.TestCase):
         line = _minimal_sent_line()
         self.assertIn('error_message=""', line)
 
+    def test_non_finite_processing_time_is_rejected(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(processing_time=bad), self.assertRaises(ValueError):
+                metrics.format_report_line(
+                    "m",
+                    alert_id=1,
+                    ip="198.51.100.1",
+                    scenario="ssh",
+                    status="sent",
+                    recipient="x@example.com",
+                    error=None,
+                    country="DE",
+                    as_number="1",
+                    as_name="Example",
+                    processing_time=bad,
+                )
+
 
 class BackendWriteTest(unittest.TestCase):
     def test_client_success_messages_are_debug_only(self):

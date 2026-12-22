@@ -185,15 +185,19 @@ QUESTDB_PASSWORD = _env_secret("QUESTDB_PASSWORD")
 
 # Retention applied to the QuestDB table after each write (ALTER TABLE ... SET
 # TTL). Default 365d; "0" disables.
-_QUESTDB_TTL_RAW = os.getenv("QUESTDB_TTL", "").strip() or "365d"
-try:
-    QUESTDB_TTL = parse_ttl(_QUESTDB_TTL_RAW)
-    QUESTDB_TTL_DAYS = ttl_days(_QUESTDB_TTL_RAW)
-except ValueError as _e:
-    raise _exit(f"Config Error: {_e}") from None
-# The package counts whole days and a day count of 0 lifts the TTL, so a shorter TTL would switch retention off.
-if QUESTDB_TTL is not None and not QUESTDB_TTL_DAYS:
-    raise _exit(f"Config Error: QUESTDB_TTL must be 0 or at least 1d, got {_QUESTDB_TTL_RAW!r}")
+if METRICS_BACKEND == "questdb":
+    _QUESTDB_TTL_RAW = os.getenv("QUESTDB_TTL", "").strip() or "365d"
+    try:
+        QUESTDB_TTL = parse_ttl(_QUESTDB_TTL_RAW)
+        QUESTDB_TTL_DAYS = ttl_days(_QUESTDB_TTL_RAW)
+    except ValueError as _e:
+        raise _exit(f"Config Error: {_e}") from None
+    # The package counts whole days and a day count of 0 lifts the TTL, so a shorter TTL would switch retention off.
+    if QUESTDB_TTL is not None and not QUESTDB_TTL_DAYS:
+        raise _exit(f"Config Error: QUESTDB_TTL must be 0 or at least 1d, got {_QUESTDB_TTL_RAW!r}")
+else:
+    QUESTDB_TTL = None
+    QUESTDB_TTL_DAYS = None
 
 
 # QuestDB downsampling ------------------------------------------------------

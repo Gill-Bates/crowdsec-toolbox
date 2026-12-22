@@ -31,8 +31,9 @@ RUN --mount=type=bind,target=/ctx \
     expected="$(wc -l < /tmp/expected.txt)"; \
     [[ "$(wc -l < /tmp/private-requirements.txt)" == "$expected" ]] \
         || { echo "requirement lines differ from the locked package set" >&2; exit 1; }; \
+    pip install --no-cache-dir --require-hashes --only-binary :all: --no-deps -r /ctx/.github/docker/wheel-build-requirements.txt; \
     tr '\n' '\0' < /tmp/private-requirements.txt \
-        | xargs -0 -n1 -P"$expected" pip wheel --no-cache-dir --no-deps --wheel-dir /artifact/wheels; \
+        | xargs -0 -n1 -P"$expected" pip wheel --no-cache-dir --no-build-isolation --no-deps --wheel-dir /artifact/wheels; \
     git init -q /tmp/shared; \
     git -C /tmp/shared fetch -q --depth 1 https://github.com/Gill-Bates/python-libraries.git "$SHARED_CHECKER_COMMIT"; \
     git -C /tmp/shared checkout -q --detach FETCH_HEAD; \

@@ -84,12 +84,14 @@ COPY --chmod=0755 crowdsec-abuse-reporter/docker/entrypoint.sh ./entrypoint.sh
 # never need a persistent volume. The entrypoint copies these into $GEOIP_DIR
 # (a tmpfs) at start; the gillbates-geoip updater (bound in app/geoip.py) overwrites that copy in place
 # when the mirror has a newer release.
-# Follow P3TERX's moving paths so each image rebuild picks up the latest files;
-# identical source commits may therefore contain different GeoIP data.
-ADD --chmod=0644 \
+# P3TERX's download branch is force-pushed as a single orphan commit; pin SHA-256s
+# here (override via --build-arg) so an upstream change fails loudly until bumped.
+ARG GEOLITE_CITY_SHA256=df31cb440ed13ce2c080d1f84193013c2bce96164e8433a729fa01bb9d1cd147
+ARG GEOLITE_ASN_SHA256=f406b8f3273f39cb53432309a71d2ca1d8ca77d981720f944733b37f321459b3
+ADD --checksum=sha256:${GEOLITE_CITY_SHA256} --chmod=0644 \
     https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb \
     /opt/geoip-baseline/GeoLite2-City.mmdb
-ADD --chmod=0644 \
+ADD --checksum=sha256:${GEOLITE_ASN_SHA256} --chmod=0644 \
     https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-ASN.mmdb \
     /opt/geoip-baseline/GeoLite2-ASN.mmdb
 

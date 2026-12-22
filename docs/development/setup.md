@@ -127,6 +127,23 @@ zensical build --config-file zensical.toml --strict --clean   # what CI runs
 `docs/license.md` is generated in CI from the root `LICENSE`; do not create or
 commit it by hand.
 
+## Updating the GeoLite2 checksums
+
+`crowdsec-abuse-reporter/docker/Dockerfile` fetches the GeoLite2 baseline from
+P3TERX's `download` branch (a single orphan commit that upstream force-pushes)
+and verifies both files with `ADD --checksum=sha256:${...}`. When upstream
+rotates the databases, update `GEOLITE_CITY_SHA256` and `GEOLITE_ASN_SHA256`
+(or pass them with `--build-arg` for a one-off build):
+
+```bash
+curl -fsSL -o GeoLite2-City.mmdb https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb
+curl -fsSL -o GeoLite2-ASN.mmdb https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-ASN.mmdb
+sha256sum GeoLite2-City.mmdb GeoLite2-ASN.mmdb
+```
+
+Put the new digests into `ARG GEOLITE_CITY_SHA256` and `ARG GEOLITE_ASN_SHA256`
+in `crowdsec-abuse-reporter/docker/Dockerfile` and commit the diff.
+
 ## Next steps
 
 - [Testing](testing.md)

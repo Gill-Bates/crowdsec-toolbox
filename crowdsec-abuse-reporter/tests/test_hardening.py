@@ -1141,6 +1141,17 @@ class ConfigDerivedSettingsTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("QUESTDB_TTL", result.stderr)
 
+    def test_questdb_ttl_is_ignored_without_questdb_backend(self):
+        expr = "(config.QUESTDB_TTL, config.QUESTDB_TTL_DAYS)"
+        for env in (
+            {"QUESTDB_TTL": "bogus"},
+            {"METRICS_BACKEND": "influxdb2", "INFLUXDB_TOKEN": "x", "QUESTDB_TTL": "bogus"},
+        ):
+            with self.subTest(env=env):
+                result = self._config(expr, **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "(None, None)")
+
     def test_unknown_legacy_https_value_is_ignored_not_read_as_http(self):
         expr = "config.INFLUXDB_USE_HTTPS"
         result = self._config(expr, INFLUXDB_URL="flux.example.net", INFLUXDB_USE_HTTPS="maybe")
@@ -1180,7 +1191,7 @@ class ConfigDerivedSettingsTest(unittest.TestCase):
             ("LOG_LEVEL", "SMTP_SERVER", "INFLUXDB_ORGANIZATION", "INFLUXDB_BUCKET", "QUESTDB_TTL"), " "
         )
         result = self._config(expr, CROWDSEC_LAPI_CREDENTIALS_PATH="", **blank)
-        expected = "('INFO', 'smtp.example.com', 'myOrg', 'crowdsec', 365, '/etc/crowdsec/local_api_credentials.yaml')"
+        expected = "('INFO', 'smtp.example.com', 'myOrg', 'crowdsec', None, '/etc/crowdsec/local_api_credentials.yaml')"
         self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
     def test_log_level_is_normalized_and_validated(self):
@@ -1310,28 +1321,6 @@ class LoggerHardeningTest(unittest.TestCase):
                 ["ok@example.com"],
             )
             self.assertEqual(logger.split_recipients(""), [])
-
-    def test_print_mail_error_counts_refused_recipients_once(self):
-        # Reaches the dict-parsing branch: contains braces and "Invalid RCPT TO"
-        # but not the literal "Invalid RCPT TO address" handled one branch above.
-        out, err = self._capture(
-            lambda: logger.print_mail_error(
-                "a@example.com,bogus",
-                "SMTP error: {'b@example.com': (550, 'Invalid RCPT TO')}",
-                7,
-            )
-        )
-        self.assertIn("1 invalid recipient(s)", err)
-        self.assertIn("Alert 7", err)
-        # The recipient list is split exactly once. A second split would repeat
-        # the "Filtered out ..." notice that split_recipients emits as a side
-        # effect, printing it twice for a single error.
-        self.assertEqual(out.count("Filtered out"), 1)
-
-    def test_print_mail_error_maps_plain_rcpt_rejection(self):
-        _, err = self._capture(lambda: logger.print_mail_error("a@example.com", "Invalid RCPT TO address", None))
-        self.assertIn("Invalid recipient address", err)
-        self.assertNotIn("Alert", err)
 
     def test_print_mail_error_without_recipient_logs_instead_of_crashing(self):
         # The shared SMTP client's default sink has no recipient (connection-level errors).

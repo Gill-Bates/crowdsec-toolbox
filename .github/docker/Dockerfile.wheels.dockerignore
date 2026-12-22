@@ -4,3 +4,4 @@
 !*/pyproject.toml
 !*/uv.lock
 !.github/scripts/private_wheels.py
+!.github/docker/wheel-build-requirements.txt

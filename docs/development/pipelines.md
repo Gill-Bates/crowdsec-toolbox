@@ -40,9 +40,13 @@ the base image of the runtime images, because a wheel built on a CI runner (Ubun
 is not valid for the Debian image and arm64 needs its own. The token is the BuildKit secret
 `python_libraries_token` (from `RELEASE_TOKEN`). In the same step the shared checker (fetched at the commit `SHARED_CHECKER_COMMIT` of the Dockerfile)
 checks the wheels against the locked set, and `private_wheels.py` seals and verifies the artifact. It holds
-`wheels/`, `checker/` and `SHA256SUMS` and is uploaded as `wheels-<arch>` (one day). Two tools whose locks
-disagree on a package fail the job. Consumers verify the artifact on the runner, then `stage_wheels.py`
-copies one tool's own wheels into a fresh directory.
+`wheels/`, `checker/` and `SHA256SUMS` and is uploaded as `wheels-<arch>` (one day). Build dependencies
+(`setuptools`, `wheel`, `Cython`, `mypy` for stub generation, and their transitive runtime packages)
+are pinned with exact versions and SHA-256 hashes for both `x86_64` and `aarch64` cp314 wheels in
+`.github/docker/wheel-build-requirements.txt`, allowlisted in `Dockerfile.wheels.dockerignore`, and
+installed with `--require-hashes --only-binary :all: --no-deps` before `pip wheel --no-build-isolation`.
+Two tools whose locks disagree on a package fail the job. Consumers verify the artifact on the runner,
+then `stage_wheels.py` copies one tool's own wheels into a fresh directory.
 ### `check` — Ruff + pytest
 
 Two parallel legs. Both install the `default` and `dev` groups of every discovered tool (plus the `gillbates-*` packages of the tools' `[project].dependencies`, installed from the artifact `wheels-amd64`) so ruff

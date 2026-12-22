@@ -134,9 +134,13 @@ there.
 - `../run.py` — thin shim over `app.main:main`
 
 ### External
-- `gillbates-crowdsec-lapi-client` (`crowdsec.py`; brings `httpx2`), `gillbates-influxdb-client` and `gillbates-questdb-client` (`metrics.py`), `dns.resolver` (`abusix.py`, `dns_utils.py`),
-  `gillbates-geoip` (`geoip.py`),
-  stdlib `sqlite3` / `fcntl` (`smtplib` / `email` live in `gillbates-smtp-client`).
+- `gillbates-crowdsec-lapi-client` (`crowdsec.py`; brings `httpx2`), `gillbates-influxdb-client` (`metrics.py`),
+  `gillbates-questdb-client` (`config.py`, `metrics.py`), `gillbates-logging` (`banner.py`, `logger.py`),
+  `gillbates-geoip` (`geoip.py`), `gillbates-github-release-checker` (`version.py`),
+  `gillbates-public-ip` (`autowhitelist.py`, `crowdsec.py`), `gillbates-shutdown-handler` (`main.py`),
+  `gillbates-smtp-client` (`abuse.py`, `config.py`, `main.py`), `gillbates-sqlite-toolkit` (`database.py`, `outbox.py`),
+  `gillbates-tsdb-sqlite` (`outbox.py`), `dnspython` / `dns.resolver` (`abusix.py`, `dns_utils.py`),
+  stdlib `sqlite3` and `email.message` / `email.mime.base` (X-ARF parts in `abuse.py`; `smtplib` lives in `gillbates-smtp-client`).
 
 <!-- MANUAL: Any manually added notes below this line are preserved on regeneration -->
 

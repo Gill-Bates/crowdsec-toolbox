@@ -20,6 +20,8 @@ Linux capabilities beyond the few the abuse reporter needs to fix the ownership 
 its data directory, `no-new-privileges`, a process limit of 128 and a `/tmp` tmpfs
 mounted `noexec,nosuid,nodev`. Both images run as user `10001`; the abuse reporter
 starts as root only to fix the ownership of `/data` and then drops to that user.
+On startup, the abuse reporter normalizes `metrics-outbox.db` and its
+`-wal`/`-shm` sidecars to mode `0600`.
 
 !!! warning "Keep the hardening intact"
     If you write your own Compose file, keep these settings. Adding capabilities or

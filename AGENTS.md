@@ -44,7 +44,7 @@ path, and shares no application code with its siblings. Each tool has its own
   |---------|----------------------------|---------|
   | `gillbates-crowdsec-lapi-client` | `packages/crowdsec-lapi-client/` | both tools (`app/crowdsec.py` binds it in each) |
   | `gillbates-github-release-checker` | `packages/github-release-checker/` | both tools (`app/version.py` reads the project version) |
-  | `gillbates-logging` | `packages/logging/` | both tools (`logger.py`, `banner.py` are thin bindings) |
+  | `gillbates-logging` | `packages/logging/` | both tools (`LineLog` in `app/boot_log.py` for exporter and `logger.py` for reporter, plus `banner.py` in each) |
   | `gillbates-influxdb-client` | `packages/influxdb-client/` | metrics exporter (`app/influxdb.py`), abuse reporter (`app/metrics.py`) |
   | `gillbates-questdb-client` | `packages/questdb-client/` | both tools |
   | `gillbates-smtp-client` | `packages/smtp-client/` | abuse reporter |

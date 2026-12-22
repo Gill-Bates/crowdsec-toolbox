@@ -132,7 +132,7 @@ minutes). See [Delivery Guarantees](delivery.md) for what reaping does — and d
 
 | Variable | Default | Description |
 |---|---|---|
-| `ABUSE_DB_PATH` | `data/abuse_alerts.db` (host), `/data/abuse_alerts.db` (container) | SQLite database location |
+| `ABUSE_DB_PATH` | `data/abuse_alerts.db` (host), `/data/abuse_alerts.db` (container) | SQLite database location; `metrics-outbox.db` sits next to it and its file plus `-wal`/`-shm` sidecars are normalized to mode `0600` on startup |
 | `GEOIP_DIR` | `data/geolite2` (host), `/tmp/geoip` (container) | Where the GeoLite2 databases are kept at runtime |
 
 ## Metrics backend
@@ -150,7 +150,8 @@ port uses 443. A path is ignored and any other scheme stops startup. A leftover 
 `*_USE_HTTPS` still fills a part the URL leaves open and logs a deprecation warning.
 
 See [Metrics Backends](../reference/metrics-backends.md) for the full variable
-list, the point schema, deduplication and retention.
+list, the point schema, deduplication and retention. `QUESTDB_TTL` is validated
+and applied only when `METRICS_BACKEND=questdb`.
 
 | Variable | Default | Description |
 |---|---|---|

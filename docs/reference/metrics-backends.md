@@ -153,15 +153,20 @@ table above):
    table above, and copy the rows with `INSERT INTO new SELECT * FROM old`; the
    upsert keys collapse the duplicates.
 3. Rename the old table out of the way and the new one to the original name.
-4. When downsampling is on, drop the rollup view of the table: a view stays bound to the old
-   base table, and its name depends only on the rollup definition, so the tool would keep it.
-   Dropping it lets the next write create a view on the swapped table.
+4. When downsampling is on, drop the rollup view of the table. The view name
+   hashes only the prefix, interval, dimensions, projections, and refresh mode
+   (not the base table identity), while the retention engine queries
+   `materialized_views()` with `WHERE base_table_name = <table>`. After the
+   rename, `CREATE MATERIALIZED VIEW IF NOT EXISTS` keeps any existing global
+   view with that name bound to the renamed old table. Dropping the old view
+   lets the next write create a view on the swapped table.
 5. Start the tool and check that the gate reports dedup as verified.
 
 ## Retention
 
-`QUESTDB_TTL` is applied after each successful write with
-`ALTER TABLE ... SET TTL`; `0` removes an existing TTL with `SET TTL 0 HOURS`
+`QUESTDB_TTL` is validated and applied only when `METRICS_BACKEND=questdb`,
+after each successful write with `ALTER TABLE ... SET TTL`; `0` removes an
+existing TTL with `SET TTL 0 HOURS`
 ([TTL: removing](https://questdb.com/docs/concepts/ttl/)).
 
 | Value | Meaning |
@@ -257,9 +262,11 @@ after an interrupt.
 
 With a backend enabled, the abuse reporter keeps the report details only there. A
 mail that has gone out must not lose its metrics point because the backend was down,
-so every point is first written to a local spool in the database file and removed
-once the backend has accepted it. The next run sends what an earlier run could not
-deliver. Sending a point twice is harmless, because the backend discards the repeat.
+so every point is first written to a local spool (`metrics-outbox.db`, next to the
+main database) and removed once the backend has accepted it. On startup, the abuse
+reporter normalizes `metrics-outbox.db` and its `-wal`/`-shm` sidecars to mode
+`0600`. The next run sends what an earlier run could not deliver. Sending a point
+twice is harmless, because the backend discards the repeat.
 
 Within one run, a failed write is repeated for transport errors and for HTTP 429 and
 5xx, honouring `Retry-After`. Any other 4xx is final: the payload or the credentials
