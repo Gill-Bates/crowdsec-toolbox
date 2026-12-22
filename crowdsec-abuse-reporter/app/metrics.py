@@ -64,7 +64,7 @@ from app.config import (
     QUESTDB_VALIDATE_CERTIFICATE,
 )
 from app.database import DB_PATH
-from app.logger import print_config_info, print_database_error, print_debug, print_error, print_info, print_warning
+from app.logger import print_config_info, print_debug, print_error, print_info, print_warning
 from app.outbox import (
     OutboxError,
     ack_metric_points,
@@ -216,15 +216,15 @@ def send_to_influxdb(payload: str) -> bool:
             client.write(payload)
     except InfluxDBUnavailableError as e:
         if e.status_code is None:
-            print_database_error(0, f"Connection error to InfluxDB at {url}: {e}")
+            print_error(f"Connection error to InfluxDB at {url}: {e}")
         else:
-            print_database_error(0, f"InfluxDB API error: {e.status_code} - {e.body[:500]}")
+            print_error(f"InfluxDB API error: {e.status_code} - {e.body[:500]}")
         return False
     except InfluxDBError as e:
-        print_database_error(0, f"InfluxDB API error: {e.status_code} - {e.body[:500]}")
+        print_error(f"InfluxDB API error: {e.status_code} - {e.body[:500]}")
         return False
     except ValueError as e:
-        print_database_error(0, f"Invalid InfluxDB write configuration: {e}")
+        print_error(f"Invalid InfluxDB write configuration: {e}")
         return False
     return True
 

@@ -403,7 +403,7 @@ class BackendWriteTest(unittest.TestCase):
                 stack.enter_context(patch.object(metrics, name, value))
             stack.enter_context(patch.object(metrics, "InfluxDBClient", factory))
             stack.enter_context(patch.object(metrics, "INFLUXDB_TOKEN", "tok"))
-            err = stack.enter_context(patch.object(metrics, "print_database_error"))
+            err = stack.enter_context(patch.object(metrics, "print_error"))
             warn = stack.enter_context(patch.object(metrics, "print_warning"))
             result = metrics.write_points(["a 1", "b 2"])
         return result, err, warn
@@ -425,7 +425,7 @@ class BackendWriteTest(unittest.TestCase):
     def test_influxdb_error_status_returns_false(self):
         result, err, _ = self._influx(lambda _request: httpx2.Response(400, text="err"))
         self.assertFalse(result)
-        self.assertIn("InfluxDB API error: 400 - err", err.call_args.args[1])
+        self.assertIn("InfluxDB API error: 400 - err", err.call_args.args[0])
 
     def test_influxdb_non_204_success_is_not_written(self):
         result, err, _ = self._influx(lambda _request: httpx2.Response(200, text="odd"))
@@ -444,7 +444,7 @@ class BackendWriteTest(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         self.assertEqual(warn.call_count, 3)
         self.assertIn("attempt 1/4", warn.call_args_list[0].args[0])
-        self.assertIn("Connection error to InfluxDB at", err.call_args.args[1])
+        self.assertIn("Connection error to InfluxDB at", err.call_args.args[0])
 
     def test_transient_failure_is_retried_then_written(self):
         answers = iter([httpx2.ConnectError("blip"), httpx2.Response(204)])
@@ -470,7 +470,7 @@ class BackendWriteTest(unittest.TestCase):
         result, err, _ = self._influx(handler)
         self.assertFalse(result)
         self.assertEqual(len(calls), 1)
-        self.assertIn("401", err.call_args.args[1])
+        self.assertIn("401", err.call_args.args[0])
 
     def test_disabled_backend_sends_nothing(self):
         with (
@@ -1236,7 +1236,7 @@ class QuestDbSnapshotGateTest(_QuestDbStubMixin, unittest.TestCase):
             patch.object(
                 crowdsec_main, "get_crowdsec_decisions", return_value=[{"id": 1, "source": {"ip": "8.8.8.8"}}]
             ),
-            patch.object(crowdsec_main, "print_database_error") as err,
+            patch.object(crowdsec_main, "print_error") as err,
         ):
             return crowdsec_main._run_metrics_snapshot("h"), err
 
@@ -1276,7 +1276,7 @@ class QuestDbSnapshotGateTest(_QuestDbStubMixin, unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(self.fake.writes, [])
         err.assert_called()
-        message = err.call_args.args[1]
+        message = err.call_args.args[0]
         self.assertIn("point(s) were not written", message)
         self.assertNotIn("outbox", message)
 

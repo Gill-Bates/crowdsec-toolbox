@@ -151,9 +151,7 @@ def check_lapi_health() -> bool:
         return False
 
 
-def get_crowdsec_alerts(
-    *, quiet: bool = False, interval_seconds: float = RUN_INTERVAL_SECONDS
-) -> list[dict[str, Any]]:
+def get_crowdsec_alerts(*, quiet: bool = False, interval_seconds: float = RUN_INTERVAL_SECONDS) -> list[dict[str, Any]]:
     """Fetch active CrowdSec alerts through the Local API; `quiet` logs the summary at DEBUG."""
     started = time.monotonic()
     alerts = _fetch_lapi_alerts(interval_seconds)

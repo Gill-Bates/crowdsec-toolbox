@@ -134,6 +134,16 @@ class MainHelpersTest(unittest.TestCase):
         send.assert_not_called()
 
     @patch.object(crowdsec_main, "print_config_info")
+    def test_deduplicate_counts_whitelisted_network_and_keeps_others(self, _print_config_info):
+        decisions = [
+            {"id": 1, "source": {"ip": "8.8.8.8"}, "scenario": "one"},
+            {"id": 2, "source": {"ip": "9.9.9.9"}, "scenario": "two"},
+        ]
+        with patch.object(crowdsec_main, "WHITELISTED_NETWORKS", (ipaddress.ip_network("8.8.8.0/24"),)):
+            alerts, _, _, whitelisted = crowdsec_main.deduplicate_and_filter_alerts(decisions, set())
+        self.assertEqual([alert["id"] for alert in alerts], [2])
+        self.assertEqual(whitelisted, 1)
+
     def test_deduplicate_keeps_the_most_confident_alert_per_subnet_and_orders_ipv4_first(self):
         decisions = [
             {"id": 1, "source": {"ip": "2001:4860:4860::8888"}},
@@ -144,16 +154,6 @@ class MainHelpersTest(unittest.TestCase):
         with patch.object(crowdsec_main, "print_config_info"):
             alerts, *_ = crowdsec_main.deduplicate_and_filter_alerts(decisions, set())
         self.assertEqual([alert["id"] for alert in alerts], [2, 4])
-
-    def test_deduplicate_counts_whitelisted_network_and_keeps_others(self, _print_config_info):
-        decisions = [
-            {"id": 1, "source": {"ip": "8.8.8.8"}, "scenario": "one"},
-            {"id": 2, "source": {"ip": "9.9.9.9"}, "scenario": "two"},
-        ]
-        with patch.object(crowdsec_main, "WHITELISTED_NETWORKS", (ipaddress.ip_network("8.8.8.0/24"),)):
-            alerts, _, _, whitelisted = crowdsec_main.deduplicate_and_filter_alerts(decisions, set())
-        self.assertEqual([alert["id"] for alert in alerts], [2])
-        self.assertEqual(whitelisted, 1)
 
     def test_handled_subnet_covers_every_address_of_it_and_nothing_else(self):
         keys = [
