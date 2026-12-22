@@ -17,7 +17,7 @@ path, and shares no application code with its siblings. Each tool has its own
 | `setup.conf` | Reference of the local setup and manual build/push commands; the only `setup.conf` in the repository (tools have none of their own) |
 | `.gitignore` | Repo-wide ignores: caches, venvs, coverage output, `*.db*`, `*.sqlite*`, `*.log`, `*.zip`, `settings.env`, `settings-*.env`, `BUILD_INFO`, generated `site/` and `docs/license.md`, `.omc/`, `.agents/`, `.claude/`, `.github/skills/`, editor files, `*.backup`, local wheel and CI build artifacts |
 | `.dockerignore` | Fallback denylist for legacy (non-BuildKit) builders (secrets, databases, logs, `data/`, `BUILD_INFO`, `.git/`, `.github/`, `docs/`, `site/`, tests, `AGENTS.md`/`CLAUDE.md`, `grafana/`); each tool's own `docker/Dockerfile.dockerignore` (e.g. `crowdsec-abuse-reporter/docker/Dockerfile.dockerignore`, `crowdsec-metrics-exporter/docker/Dockerfile.dockerignore`) is the primary allowlist under BuildKit |
-| `.trivyignore` | Trivy ignore list used by the `ci.yml`, `docs-build.yml`, `release.yml` and `security.yml` scans; currently empty on purpose. Every entry added later needs a reason |
+| `.trivyignore` | Trivy ignore list used by the `ci.yml`, `docs-build.yml`, `release.yml` scans; currently empty on purpose. Every entry added later needs a reason |
 
 ## Subdirectories
 | Directory | Purpose |
@@ -25,7 +25,7 @@ path, and shares no application code with its siblings. Each tool has its own
 | `crowdsec-abuse-reporter/` | CrowdSec LAPI bans → Abusix contact lookup → X-ARF abuse mail, at-most-once (see `crowdsec-abuse-reporter/AGENTS.md`) |
 | `crowdsec-metrics-exporter/` | CrowdSec decisions via the Local API → InfluxDB 2.x or QuestDB time series (see `crowdsec-metrics-exporter/AGENTS.md`) |
 | `docs/` | Central documentation site (Zensical) — see `docs/AGENTS.md` |
-| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `security.yml` manual rescan of the published images, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`private_wheels.py` (shared script, byte-for-byte copy: ties the wheels to the locks, `seal`, `verify`, `imports`) and `stage_wheels.py` (selects one tool's wheels from the verified artifact), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `failure_issue.py`, `tool_list.py` (the one list of tools and their smoke-test imports), `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
+| `.github/` | `workflows/` (`ci.yml` PR gate and release gate, `release.yml`, `docs-build.yml`), `docker/` (`Dockerfile.wheels` and its allowlist: the one build of the `gillbates-*` wheels), `scripts/` (`private_wheels.py` (shared script, byte-for-byte copy: ties the wheels to the locks, `seal`, `verify`, `imports`) and `stage_wheels.py` (selects one tool's wheels from the verified artifact), `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `tool_list.py` (the one list of tools and their smoke-test imports), `release_tags.py`, `prune_replaced.py`, `release_notes.py`, `release_publish.cjs` and their tests), `zizmor.yml` (reasoned ignores for the zizmor job), `img/` (logos); pipelines are documented in `docs/development/pipelines.md`. `.github/skills/` is gitignored local tooling |
 
 ## For AI Agents
 
@@ -98,8 +98,7 @@ path, and shares no application code with its siblings. Each tool has its own
   stable release older version tags are deleted from Docker Hub, and objects no tag reaches any
   more are pruned (`prune_replaced.py`), so `DOCKERHUB_TOKEN` needs Delete permission. The tool list comes from `tool_list.py`: a
   new `crowdsec-<name>` tool needs `docker/smoke-imports.txt` and `CHANGELOG.md` besides its Dockerfile. Each index
-  digest is attested (`attest` job) before older tags are pruned and the release is created;
-  `security.yml` rescans the `-latest` images on demand.
+  digest is attested (`attest` job) before older tags are pruned and the release is created.
 
 ### Testing Requirements
 ```bash
@@ -140,8 +139,7 @@ image once per target platform. Smoke-test and scan that image in the local Dock
 its image ID before pushing, and build the multi-arch index from the platform digests returned by
 the pushes. Attach attestations to the published digest. Use the scanner supplied by a reviewed,
 SHA-pinned Trivy action, or a release CLI verified by checksum or signature. Retain the full
-vulnerability report before filtering the blocking verdict. There is no scheduled scan;
-a manual rescan scans the published platform digests.
+vulnerability report before filtering the blocking verdict. There is no scheduled scan.
 
 Use the `python` compiled-distributions, `docker`, and `ci-pipelines` rules for `gillbates-*`.
 Build the stripped Cython wheels once per run, source revision, target platform and Python ABI.

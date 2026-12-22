@@ -7,7 +7,6 @@ Four GitHub Actions workflows live in `.github/workflows/`.
 | CI | `ci.yml` | push to any branch, PR to `main`, manual, called by `release.yml` | The gate: lint, tests, Dockerfiles, manifest invariants, workflow lint, source secret scan |
 | Deploy Documentation | `docs-build.yml` | docs changes, manual, after a successful release | Builds this site `--strict`, scans its dependencies, deploys to GitHub Pages |
 | Release | `release.yml` | `v*` tag, manual | Runs the CI gate, builds both images multi-arch, publishes them to Docker Hub, creates the GitHub Release |
-| Security rescan | `security.yml` | manual | Rescans the published `-latest` images; a failed run opens or updates a tracking issue |
 
 Every job starts with `.github/scripts/ci_job_setup.py`, which prints the agent
 banner and points `TMPDIR`, `TMP` and `TEMP` at the job temp directory. All actions
@@ -167,12 +166,6 @@ Hub.
     counted. Rebuilding on a fresh base image usually clears a block. An accepted
     exception goes into `.trivyignore` with a reason and an `exp:` date. The JSON
     report is uploaded as an artifact.
-
-### Manual rescan
-
-`security.yml` resolves each tool's `<tool>-latest` to its platform digests, scans
-each one, uploads the reports and fails when a tool has no complete published
-image or a scan blocks. A failed run opens or updates one tracking issue.
 
 ### Existing images are replaced
 

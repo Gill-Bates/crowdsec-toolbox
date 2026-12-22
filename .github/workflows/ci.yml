@@ -133,7 +133,6 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/test_ci_helpers.py
           python3 .github/scripts/test_private_wheels.py
-          python3 .github/scripts/test_failure_issue.py
           python3 .github/scripts/test_shared_code.py
           python3 .github/scripts/test_prune_replaced.py
           python3 .github/scripts/test_tool_list.py

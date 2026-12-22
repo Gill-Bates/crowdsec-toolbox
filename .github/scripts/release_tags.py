@@ -8,7 +8,7 @@
 
 Subcommands: ``publish`` (version tags, then `-latest` when stable and newest), ``delete-fragments``
 (declared `<tool>-<version>-<arch>` tags), ``prune`` (older releases after a verified `-latest`) and
-``push-image`` and ``resolve-published`` (the platform digests behind each `<tool>-latest`).
+``push-image``.
 """
 
 import argparse
@@ -627,47 +627,6 @@ def run_publish() -> int:
     return 0
 
 
-def resolve_published(
-    image: str, inspect: Callable[[str], tuple[str, dict[str, str]]]
-) -> tuple[list[dict[str, str]], list[str]]:
-    """Resolve each `<tool>-latest` to its platform digests; returns (scan rows, problems)."""
-    rows: list[dict[str, str]] = []
-    problems: list[str] = []
-    for tool in TOOLS:
-        reference = f"{image}:{tool}-latest"
-        try:
-            index_digest, entries = inspect(reference)
-        except ReleaseTagsError as exc:
-            problems.append(f"{tool}: no published image ({reference}): {exc}")
-            continue
-        absent = [f"linux/{arch}" for arch in ARCHES if f"linux/{arch}" not in entries]
-        if absent:
-            problems.append(f"{tool}: {reference} lacks {', '.join(absent)}")
-            continue
-        for platform, digest in sorted(entries.items()):
-            rows.append(
-                {
-                    "tool": tool,
-                    "arch": platform.removeprefix("linux/").replace("/", "-"),
-                    "digest": digest,
-                    "index_digest": index_digest,
-                }
-            )
-    return rows, problems
-
-
-def run_resolve_published() -> int:
-    rows, problems = resolve_published(_require_env("IMAGE_NAME"), inspect_manifest)
-    for problem in problems:
-        log("error", problem)
-    for row in rows:
-        log("info", f"{row['tool']} {row['arch']}: {row['digest']} (index {row['index_digest']})")
-    write_outputs(
-        {"matrix": json.dumps({"include": rows}), "has_rows": str(bool(rows)).lower(), "problems": "; ".join(problems)}
-    )
-    return 0
-
-
 def run_delete_fragments() -> int:
     intents = parse_fragment_intents(Path(_require_env("INTENT_DIR")))
     if not intents:
@@ -689,7 +648,6 @@ COMMANDS: dict[str, Callable[[], int]] = {
     "delete-fragments": run_delete_fragments,
     "prune": run_prune,
     "push-image": run_push_image,
-    "resolve-published": run_resolve_published,
 }
 
 

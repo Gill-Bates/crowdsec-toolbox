@@ -459,30 +459,7 @@ class PushedDigestParsingTest(unittest.TestCase):
             self.assertFalse(Path(environment["DIGEST_FILE"]).exists())
 
 
-class PublishedImageResolutionTest(unittest.TestCase):
-    def test_resolves_every_platform_and_reports_a_tool_without_image(self):
-        first = release_tags.TOOLS[0]
-
-        def digest(char):
-            return "sha256:" + char * 64
-
-        def inspect(reference):
-            if reference.startswith(f"hub/img:{first}-"):
-                return digest("a"), {"linux/amd64": digest("b"), "linux/arm64": digest("c")}
-            raise release_tags.ReleaseTagsError("not found")
-
-        rows, problems = release_tags.resolve_published("hub/img", inspect)
-        self.assertEqual({row["arch"] for row in rows}, {"amd64", "arm64"})
-        self.assertEqual({row["tool"] for row in rows}, {first})
-        self.assertEqual(len(problems), len(release_tags.TOOLS) - 1)
-
-    def test_incomplete_platform_set_is_a_problem(self):
-        rows, problems = release_tags.resolve_published(
-            "hub/img", lambda _: ("sha256:" + "a" * 64, {"linux/amd64": "sha256:" + "b" * 64})
-        )
-        self.assertEqual(rows, [])
-        self.assertEqual(len(problems), len(release_tags.TOOLS))
-
+class PruneSelectionTest(unittest.TestCase):
     def test_cleanup_never_selects_attestation_tags(self):
         tags = {"sha256-" + "a" * 64: "sha256:" + "d" * 64}
         for tool in release_tags.TOOLS:

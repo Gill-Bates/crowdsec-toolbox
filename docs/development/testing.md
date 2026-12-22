@@ -43,7 +43,7 @@ are not broad functional coverage.
 ## Repository helper scripts
 The CI scripts in `.github/scripts/` have their own tests, which CI runs as plain
 scripts: `test_ci_helpers.py`, `test_trivy_report.py`,
-`test_private_wheels.py`, `test_release_tags.py`, `test_prune_replaced.py`, `test_failure_issue.py`,
+`test_private_wheels.py`, `test_release_tags.py`, `test_prune_replaced.py`,
 `test_shared_code.py`, `test_tool_list.py` and
 `test_release_publish.cjs` (run with `node --test`). `test_shared_code.py` fails when one of
 the deliberately duplicated modules of the two tools drifts from its sibling.
