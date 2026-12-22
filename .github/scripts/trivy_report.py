@@ -98,19 +98,14 @@ def prove_coverage(report: dict[str, Any], classes: list[str], scan_input: Path 
                 raise ScanError("secret scan input missing or empty")
             covered.append(f"secret input: {scan_input} is present and non-empty")
             continue
-        field = "MisconfSummary" if cls == "config" else "Packages"
         proofs = [
             r
             for r in results_of(report)
-            if r.get("Class") == cls
-            and (isinstance(r.get(field), dict) if cls == "config" else isinstance(r.get(field), list) and r[field])
+            if r.get("Class") == cls and isinstance(r.get("Packages"), list) and r["Packages"]
         ]
         if not proofs:
-            hint = "" if cls == "config" else " (scan without list-all-pkgs?)"
-            raise ScanError(f"no {cls} result with {field} in the report{hint}")
-        for r in proofs:
-            size = "" if cls == "config" else f", {len(r[field])} packages"
-            covered.append(f"{cls}: {r.get('Target', 'unknown target')}{size}")
+            raise ScanError(f"no {cls} result with Packages in the report (scan without list-all-pkgs?)")
+        covered.extend(f"{cls}: {r.get('Target', 'unknown target')}, {len(r['Packages'])} packages" for r in proofs)
     return covered
 
 
@@ -278,15 +273,6 @@ def render(
     return "\n".join(lines)
 
 
-def write_verdict(path: Path | None, verdict: str) -> None:
-    if path is None:
-        return
-    try:
-        path.write_text(f"{verdict}\n", encoding="utf-8")
-    except OSError as exc:
-        raise ScanError(f"cannot write verdict file ({exc.__class__.__name__})") from exc
-
-
 def run_status(args: argparse.Namespace) -> int:
     report = load_report(args.report)
     # A clean secret scan has no Results, so the log must show the scanner was enabled.
@@ -303,7 +289,6 @@ def run_status(args: argparse.Namespace) -> int:
     found = collect_findings(report, ignores)
     vuln_scan = any(cls in VULN_CLASSES for cls in args.expect_class)
     verdict = verdict_line(found, vuln_scan)
-    write_verdict(args.verdict_file, verdict)
     scope = SCOPE_LINE if vuln_scan else f"{SOURCE_SCOPE_LINE}\n\n_{SCAN_EVIDENCE_NOTE}_"
     print(render(args.summary_title, verdict, found.blocking, args.list, scope))
     if found.blocking and args.fail_on_findings == "true":
@@ -342,7 +327,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit 1 on blocking findings; a value lets a workflow pass its gate switch",
     )
     status.add_argument("--ignorefile", type=Path, help="Plain .trivyignore applied to the verdict only")
-    status.add_argument("--verdict-file", type=Path, help="Also write the verdict line here")
     status.add_argument("--summary-title", help="Print a markdown summary under this heading")
     status.add_argument("--list", type=int, default=0, help="List up to N findings")
     return parser
@@ -357,10 +341,6 @@ def main(argv: list[str] | None = None) -> int:
     except ScanError as exc:
         verdict = f"{FAILED_PREFIX}{exc}"
         log("error", verdict)
-        try:
-            write_verdict(args.verdict_file, verdict)
-        except ScanError as write_exc:
-            log("error", str(write_exc))
         print(render(args.summary_title, verdict, [], 0))
         return 2
 

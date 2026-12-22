@@ -113,7 +113,7 @@ named once in a startup warning (container) or on every run (direct host run).
 
 | Removed variable | Now derived from |
 |---|---|
-| `CROWDSEC_LAPI_TIMEOUT` | Starts at 10 s and doubles after each LAPI timeout, up to half the run interval (30 s to 300 s); the retry is logged. Other failures are not retried with a longer timeout |
+| `CROWDSEC_LAPI_TIMEOUT` | Starts at 10 s and doubles after each LAPI timeout, up to half the run interval (30 s to 300 s); the retry is logged. Other failures are not retried with a longer timeout. Each step makes up to 3 attempts, so an unresponsive LAPI holds a run for three times the sum of all steps (at least six times the upper limit) plus retry delays |
 | `REQUEST_TIMEOUT` | InfluxDB: 10 s plus the payload size at an assumed 128 KiB/s, at most half the run interval (30 s to 300 s). QuestDB: that upper bound |
 | `CROWDSEC_ALERT_LIMIT` | The LAPI client starts at its own default of 10000 and multiplies the limit until a response is shorter than the limit, which proves completeness; the ceiling is 100000 |
 | `EVENTS_SINCE` | Two runs plus jitter plus 5 min (at least 10 min, 1 h with `RUN_ONCE`, at most 30 d), capped by `QUESTDB_TTL` for QuestDB, because older events would be dropped again |

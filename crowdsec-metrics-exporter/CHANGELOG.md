@@ -27,9 +27,6 @@
 - `Fix` `KEY="value" # note` in `settings.env` is read without quotes and comment, and an event meta value of `null` is no longer exported as `None`.
 - `Fix` A heartbeat that cannot be written now fails the run.
 
-<details markdown="1">
-<summary>Previous versions...</summary>
-
 ## [1.0.3] - 2026-11-20
 
 - `Changed` **Breaking:** Invalid `INFLUXDB_PORT`, `QUESTDB_PORT`, `CROWDSEC_ALERT_LIMIT` or `EVENTS_ENABLED` values now abort startup with a `Config Error` instead of silently falling back to the default. `INFLUXDB_URL` must be a bare host name, like `QUESTDB_URL`.

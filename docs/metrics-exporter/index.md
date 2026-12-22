@@ -28,7 +28,7 @@ same data again. See [Metrics Backends](../reference/metrics-backends.md#dedupli
 | Code | Meaning |
 |---|---|
 | `0` | Success, including a run that found nothing new to export |
-| `1` | The LAPI fetch or a backend write failed (including a rejected TLS handshake); for QuestDB, the server is older than QuestDB 10 (nothing is written), the deduplication gate could not be verified (nothing is written) or a configured `QUESTDB_TTL` could not be set (the data is kept and not sent again); or the data is incomplete: event details could not be fetched, the alert fetch hit its ceiling, an alert or event has no usable timestamp, or an alert or decision has a missing or invalid `id` and was skipped. Valid records are still exported, but the heartbeat is not refreshed. An invalid timeout setting also exits `1` with a `Config Error` before any fetch |
+| `1` | The LAPI fetch or a backend write failed (including a rejected TLS handshake); for QuestDB, the server is older than QuestDB 10 (nothing is written), the deduplication gate could not be verified (nothing is written) or a configured `QUESTDB_TTL` could not be set (the data is kept and not sent again); or the data is incomplete: event details could not be fetched, the alert fetch hit its ceiling, an alert or event has no usable timestamp, or an alert or decision has a missing or invalid `id` and was skipped. Valid records are still exported, but the heartbeat is not refreshed. |
 
 Cron and the container health check both see this exit code.
 
@@ -56,9 +56,9 @@ and the run exits `1` when either failed.
 - With `METRICS_BACKEND=influxdb2`, plain HTTP and
   `INFLUXDB_VALIDATE_CERTIFICATE=false` log a warning on every run. A rejected
   TLS handshake fails the run with exit `1`.
-- A QuestDB retention (`QUESTDB_TTL`) that cannot be set exits `1`. The data stays
-  stored and is not sent again. A failed downsampling rollup only logs an error and
-  keeps the full retention of the raw table.
+- A QuestDB retention (`QUESTDB_TTL`) or downsampling rollup that cannot be set up
+  exits `1`. The data stays stored and is not sent again, and the raw table keeps
+  its full retention.
 
 ## Documentation
 

@@ -9,7 +9,8 @@ and component styles are implemented in [`extra.css`](../stylesheets/extra.css);
 | Token | Light: Arctic Paper | Dark: Midnight Navy | Use |
 |---|---|---|---|
 | `--cst-bg` | `#F5F8FB` | `#0C1928` | Page background |
-| `--cst-header` | `#FFFFFF` | `#102236` | Header, tabs, and footer surfaces |
+| `--cst-header` | `#FFFFFF` | `#102236` | Footer surface |
+| `--cst-header-from` / `--cst-header-to` | `#087C80` / `#4554AD` | `#0B6468` / `#35428A` | Header and tabs gradient, white text |
 | `--cst-surface` | `#FFFFFF` | `#14293C` | Cards, code, and callouts |
 | `--cst-surface-alt` | `#EAF2F6` | `#1B3449` | Secondary surfaces and control hover |
 | `--cst-text` | `#152A3B` | `#F1F7FA` | Main text |
@@ -25,28 +26,25 @@ and component styles are implemented in [`extra.css`](../stylesheets/extra.css);
 
 ## Typography
 
-| Role | Typeface | Weights |
-|---|---|---|
-| Headlines, body, navigation, and buttons | IBM Plex Sans | 400, 500, 600, 700 |
-| Code and technical labels | IBM Plex Mono | 400, 500, 700 |
+Headlines, body, navigation, and buttons use the system stack `"Avenir Next",
+"Segoe UI", "Helvetica Neue", Arial, sans-serif`. Code uses the browser's
+monospace font. No font is loaded from a third party, and Zensical's font
+integration stays disabled.
 
-The fonts load from the Google Fonts CSS2 API with `display=swap`. The exact
-request, including weights and fallbacks, is in `extra.css`; the CSS import is
-the only font source, so Zensical's font integration stays disabled.
+## Layout
 
-## Layout density
-
-The landing page keeps its hero and destination cards compact beside the
-reference content.
+Every page renders its content in one rounded, bordered card with a shadow. The
+landing page hero is centred: logo, eyebrow, headline, tagline, and actions.
 
 | Element | Size |
 |---|---|
 | Body text | `0.8rem` |
-| Heading scale | `h1` `2.1em`, `h2` `1.55em`, `h3` `1.2em` relative to body text |
+| Content card radius | `1.25rem`, `1rem` below `76.25em` |
+| Content card padding | Fluid, up to `2.4rem` |
 | Hero heading | Fluid, up to `3.25em` relative to body text; measure of `26ch` |
-| Hero panel padding | Fluid, up to `2.5rem` |
-| Card padding | `1rem` |
-| Card grid gap | `0.75rem` |
+| Card padding and radius | `1rem` |
+| Card grid | Two columns, one below `45em` |
+| Buttons | Pill shape |
 
 ## Action variants
 

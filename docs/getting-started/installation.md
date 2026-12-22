@@ -84,7 +84,7 @@ the container health checks able to detect a broken run.
 | Code | crowdsec-abuse-reporter | crowdsec-metrics-exporter |
 |---|---|---|
 | `0` | Normal run; per-report DNS or send failures still exit 0 | Success, including "nothing new to export" |
-| `1` | Hard failure: configuration, GeoIP cold start, database initialization or persistence, LAPI fetch, or metrics failure (including an outbox/backend failure or saturation) | LAPI fetch, backend write, QuestDB version/deduplication/TTL check, incomplete alert or event data, invalid record IDs or timestamps, or invalid timeout configuration |
+| `1` | Hard failure: configuration, GeoIP cold start, database initialization or persistence, LAPI fetch, or metrics failure (including an outbox/backend failure or saturation) | LAPI fetch, backend write, QuestDB version/deduplication/TTL check, incomplete alert or event data, or invalid record IDs or timestamps |
 | `130` | Interrupted | — |
 
 ## Next steps

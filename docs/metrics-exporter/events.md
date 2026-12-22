@@ -27,8 +27,9 @@ so alerts that arrive without them are enriched individually via
 `http_path` is a field rather than a tag because scan paths are effectively
 unbounded and QuestDB `SYMBOL` columns are a poor fit for high cardinality.
 
-ASN and geo data are **not** duplicated per event. Join on `alert_id` against the
-alert table instead.
+ASN and geo data are **not** duplicated per event. Join on `host` and `alert_id`
+against the alert table instead; `alert_id` is only unique per CrowdSec instance.
+In InfluxDB the host of the alert data is the measurement name.
 
 ## Deduplication
 

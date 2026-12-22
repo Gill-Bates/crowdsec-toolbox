@@ -114,8 +114,8 @@ Two outcomes are kept apart in the log and in the result: *data written* and
 cannot be set up exits `1` as well, but the data stays stored and is not sent again.
 The reporter behaves the same: rows already
 acknowledged leave the outbox and are not resent for a failed TTL. A failed
-downsampling rollup logs an error and
-keeps the full raw TTL, which loses no data and does not change the exit code.
+rollup keeps the full raw TTL, so no data is lost. A rollup that is still
+refreshing also keeps the full raw TTL, but does not fail the run.
 
 | Table | Upsert keys |
 |---|---|
@@ -297,7 +297,6 @@ The variables are identical for both tools (`QUESTDB_DOWNSAMPLING` is described 
 | Variable | Applies to |
 |---|---|
 | `METRICS_BACKEND` | both backends |
-| `REQUEST_TIMEOUT` | exporter only, both backends |
 | `INFLUXDB_URL`, `INFLUXDB_PORT`, `INFLUXDB_USE_HTTPS`, `INFLUXDB_VALIDATE_CERTIFICATE`, `INFLUXDB_ORGANIZATION`, `INFLUXDB_BUCKET`, `INFLUXDB_TOKEN` | `influxdb2` |
 | `QUESTDB_URL`, `QUESTDB_PORT`, `QUESTDB_USE_HTTPS`, `QUESTDB_VALIDATE_CERTIFICATE`, `QUESTDB_TABLE`, `QUESTDB_TTL`, `QUESTDB_DOWNSAMPLING`, `QUESTDB_TOKEN`, `QUESTDB_USERNAME`, `QUESTDB_PASSWORD` | `questdb` |
 

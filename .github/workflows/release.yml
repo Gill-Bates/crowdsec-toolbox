@@ -300,13 +300,8 @@ jobs:
           [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected image ID: $image_id" >&2; exit 1; }
           echo "image_id=${image_id}" >> "$GITHUB_OUTPUT"
 
-      # Cheap but real: proves the `default` dependency group actually resolved
-      # inside the image (pip is removed there; the Dockerfile ran `pip check` before)
-      # and that the entrypoint is present and executable. A
-      # missing runtime dependency would otherwise only surface on the first
-      # container start in production. The application itself is not imported,
-      # because importing app.config has side effects and exits on absent
-      # settings.
+      # Runtime imports and entrypoint only: importing app.config exits on absent settings,
+      # so the application itself is not imported.
       - name: Smoke-test the image
         env:
           IMAGE: ${{ steps.image.outputs.image_id }}

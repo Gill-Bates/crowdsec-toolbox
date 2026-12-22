@@ -52,8 +52,9 @@ def max_jitter_seconds(interval_seconds: int) -> int:
 def timeout_cap_seconds(interval_seconds: int) -> float:
     """Return the longest single-request timeout: half the interval, so one hung call cannot eat the next slot.
 
-    The ladder of `lapi_timeouts` retries after each timeout, so a LAPI that never answers can hold a
-    run for the sum of all rungs (about twice this cap); the entrypoint then skips the missed slots.
+    Each rung of `lapi_timeouts` gets up to 3 attempts in the LAPI client, so a LAPI that never answers
+    can hold a run for three times the sum of all rungs (six times this cap or more) plus backoff;
+    the entrypoint then skips the missed slots.
     """
     return min(max(interval_seconds / 2, _MIN_TIMEOUT_CAP_SECONDS), _MAX_TIMEOUT_CAP_SECONDS)
 
@@ -61,8 +62,8 @@ def timeout_cap_seconds(interval_seconds: int) -> float:
 def lapi_timeouts(interval_seconds: int) -> tuple[float, ...]:
     """Return the request timeouts to try in order; each one is used only after the previous one timed out.
 
-    The rungs add up to roughly twice the last one, so the worst case of one LAPI operation exceeds
-    the cap of a single request.
+    The rungs add up to two to three times the last one, and the LAPI client makes up to 3 attempts
+    per rung, so the worst case of one LAPI operation is far above the cap of a single request.
     """
     cap = timeout_cap_seconds(interval_seconds)
     ladder = []

@@ -119,7 +119,7 @@ def build_body(workflow: str, event: str, url: str) -> str:
     return (
         f"The workflow **{workflow}** failed ({event}, {stamp}).\n\n"
         f"Run: {url}\n\n"
-        "The run summary lists the affected packages and the failed step. This issue "
+        "The run summary lists the affected images and the failed step. This issue "
         "stays open while the failure recurs; a later failed run adds a comment. "
         "Close it once a run is green again."
     )

@@ -1,12 +1,13 @@
 # Build Pipelines
 
-Three GitHub Actions workflows live in `.github/workflows/`.
+Four GitHub Actions workflows live in `.github/workflows/`.
 
 | Workflow | File | Trigger | Purpose |
 |---|---|---|---|
 | CI | `ci.yml` | push to any branch, PR to `main`, manual, called by `release.yml` | The gate: lint, tests, Dockerfiles, manifest invariants, workflow lint, source secret scan |
 | Deploy Documentation | `docs-build.yml` | docs changes, manual, after a successful release | Builds this site `--strict`, scans its dependencies, deploys to GitHub Pages |
 | Release | `release.yml` | `v*` tag, manual | Runs the CI gate, builds both images multi-arch, publishes them to Docker Hub, creates the GitHub Release |
+| Security rescan | `security.yml` | manual | Rescans the published `-latest` images; a failed run opens or updates a tracking issue |
 
 Every job starts with `.github/scripts/ci_job_setup.py`, which prints the agent
 banner and points `TMPDIR`, `TMP` and `TEMP` at the job temp directory. It installs
@@ -17,7 +18,7 @@ run for the same ref; the release gate on a tag ref is never cancelled.
 
 ## CI
 
-`discover` runs first; the other jobs run in parallel after it, except `check`, which also waits for `wheels`. `release.yml` calls the same workflow as its gate.
+`discover` lists the tools for `manifest`, `container` and `check`, which wait for it; `check` also waits for `wheels`. The other jobs start at once. `release.yml` calls the same workflow as its gate.
 
 ### `discover` — the tool list
 
@@ -89,7 +90,8 @@ purpose and drops to `app` through `gosu`, which Trivy reports as a HIGH finding
 
 Rejects a reintroduced per-tool `requirements.txt` or a committed `BUILD_INFO`,
 and checks that `[project].version` is release-shaped
-(`X.Y`, `X.Y.Z`, optionally with a `-suffix`).
+(`X.Y`, `X.Y.Z`, optionally with a `-suffix`). It also rejects a committed
+`docs/license.md` and runs the tests of the CI helper scripts in `.github/scripts/`.
 
 !!! warning "Why `requirements.txt` is rejected"
     It would give the manual build in the root `setup.conf` and the tool's own
@@ -106,7 +108,7 @@ and checks that `[project].version` is release-shaped
 
 | Trigger | Behaviour |
 |---|---|
-| Push to `main` touching `docs/**`, `zensical.toml`, `LICENSE`, the CI scripts, `.trivyignore` or the workflow | Build, scan, deploy |
+| Push to `main` touching `docs/**`, `zensical.toml`, `LICENSE`, `ci_job_setup.py`, `ci_output.py`, `trivy_report.py`, `.trivyignore` or the workflow | Build, scan, deploy |
 | Pull request touching the same paths | Build and scan only, no deploy |
 | `workflow_dispatch` | Build, scan; deploy from `main`, or from another branch with the `deploy` input |
 | Successful `Release` run for a `v*` tag | Rebuild, scan, deploy, so the site follows what was published |

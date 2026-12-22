@@ -15,9 +15,9 @@ path, and shares no application code with its siblings. Each tool has its own
 | `LICENSE` | MPL-2.0 for the repository (the private `gillbates-*` packages in the images are proprietary and ship only compiled); `docs/license.md` is generated from it in CI |
 | `ruff.toml` | Shared ruff baseline (rules, `BLE001` ignore, formatter); the tools and `.github/scripts/ruff.toml` extend it. Not a Python manifest, so the root-`pyproject.toml` ban does not apply |
 | `setup.conf` | Reference of the local setup and manual build/push commands; the only `setup.conf` in the repository (tools have none of their own) |
-| `.gitignore` | Repo-wide ignores: caches, venvs (`.venv/`, `.venv.*`), `*.db*`, `*.sqlite*`, `*.log`, `settings.env`, `settings-*.env`, `BUILD_INFO`, generated `site/` and `docs/license.md`, `.omc/`, `.claude/`, `.github/skills/`, `*.backup` |
+| `.gitignore` | Repo-wide ignores: caches, venvs, coverage output, `*.db*`, `*.sqlite*`, `*.log`, `*.zip`, `settings.env`, `settings-*.env`, `BUILD_INFO`, generated `site/` and `docs/license.md`, `.omc/`, `.agents/`, `.claude/`, `.github/skills/`, editor files, `*.backup`, local wheel and CI build artifacts |
 | `.dockerignore` | Fallback denylist for legacy (non-BuildKit) builders (secrets, databases, logs, `data/`, `BUILD_INFO`, `.git/`, `.github/`, `docs/`, `site/`, tests, `AGENTS.md`/`CLAUDE.md`, `grafana/`); each tool's own `docker/Dockerfile.dockerignore` (e.g. `crowdsec-abuse-reporter/docker/Dockerfile.dockerignore`, `crowdsec-metrics-exporter/docker/Dockerfile.dockerignore`) is the primary allowlist under BuildKit |
-| `.trivyignore` | Trivy ignore list used by the `ci.yml`, `docs-build.yml`, and `release.yml` scans; currently empty on purpose. Every entry added later needs a reason |
+| `.trivyignore` | Trivy ignore list used by the `ci.yml`, `docs-build.yml`, `release.yml` and `security.yml` scans; currently empty on purpose. Every entry added later needs a reason |
 
 ## Subdirectories
 | Directory | Purpose |
@@ -50,7 +50,7 @@ path, and shares no application code with its siblings. Each tool has its own
   | `gillbates-smtp-client` | `packages/smtp-client/` | abuse reporter |
   | `gillbates-shutdown-handler` | `packages/shutdown-handler/` | both tools (SIGINT/SIGTERM handling in `main.py`) |
   | `gillbates-sqlite-toolkit` | `packages/sqlite-toolkit/` | abuse reporter (`app/database.py` connection and WAL checkpoint) |
-| `gillbates-tsdb-sqlite` | `packages/tsdb-sqlite/` | abuse reporter (`app/outbox.py` metrics spool) |
+  | `gillbates-tsdb-sqlite` | `packages/tsdb-sqlite/` | abuse reporter (`app/outbox.py` metrics spool) |
   | `gillbates-geoip` | `packages/geoip/` | abuse reporter (`app/geoip.py` is a thin binding) |
   | `gillbates-public-ip` | `packages/public-ip/` | abuse reporter (`get_node_ip()` in `app/crowdsec.py`, `app/autowhitelist.py`) |
 

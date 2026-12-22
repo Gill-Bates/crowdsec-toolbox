@@ -42,7 +42,8 @@ cd crowdsec-toolbox
 python3.14 -m venv .venv && source .venv/bin/activate
 pip install --upgrade "pip>=25.1"
 # private repo, local checkout: every gillbates-* package of the tools' [project].dependencies
-for pkg in logging shutdown-handler influxdb-client questdb-client crowdsec-lapi-client smtp-client geoip public-ip; do
+for pkg in github-release-checker logging shutdown-handler influxdb-client questdb-client \
+           crowdsec-lapi-client smtp-client geoip public-ip sqlite-toolkit tsdb-sqlite; do
     pip install -e "/opt/python-libraries/packages/$pkg"
 done
 pip install --group crowdsec-abuse-reporter/pyproject.toml:default \
