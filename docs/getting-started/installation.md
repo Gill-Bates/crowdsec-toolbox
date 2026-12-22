@@ -11,6 +11,12 @@ see [Docker Deployment](docker.md).
 
 The Docker images need none of this on the host.
 
+The commands below expect this repository in `/opt/crowdsec-toolbox`:
+
+```bash
+git clone https://github.com/Gill-Bates/crowdsec-toolbox.git /opt/crowdsec-toolbox
+```
+
 ## crowdsec-abuse-reporter
 
 ```bash
@@ -73,8 +79,13 @@ so scheduling is cron's job:
 * * * * * cd /opt/crowdsec-toolbox/crowdsec-metrics-exporter && /opt/jobs/crowdsec_influx/bin/python main.py
 ```
 
-The `RUN_INTERVAL`, `RUN_EVERY_HOUR` and `RUN_ONCE` variables are read by the container entrypoints,
-**not** by the applications. A host run ignores them entirely.
+Cron does not inherit the variables you exported in your shell. Set them in the
+crontab or in a wrapper script that only the job's user can read, because they
+include passwords and tokens.
+
+A host run does not repeat itself: `RUN_ONCE`, `RUN_EVERY_HOUR` and `RUN_INTERVAL`
+schedule nothing outside the containers. Set `RUN_INTERVAL` to your cron period
+anyway, because both tools derive timeouts and limits from it.
 
 ## Exit codes
 
@@ -85,7 +96,7 @@ the container health checks able to detect a broken run.
 |---|---|---|
 | `0` | Normal run; per-report DNS or send failures still exit 0 | Success, including "nothing new to export" |
 | `1` | Hard failure: configuration, GeoIP cold start, database initialization or persistence, LAPI fetch, or metrics failure (including an outbox/backend failure or saturation) | LAPI fetch, backend write, QuestDB version/deduplication/TTL check, incomplete alert or event data, or invalid record IDs or timestamps |
-| `130` | Interrupted | — |
+| `130` | Interrupted | Second stop signal; the first one exits `0` |
 
 ## Next steps
 

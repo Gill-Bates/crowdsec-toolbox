@@ -4,9 +4,8 @@ The reporter reads configuration from its environment. For Docker Compose, copy
 `docker/settings.env.example` and fill in the values.
 
 !!! note "Some variables are missing from `settings.env.example`"
-    The template does not list every variable: `CROWDSEC_LAPI_CREDENTIALS_PATH` is
-    supported but appears only as a comment, and `GEOIP_DIR` and `METRICS_ONLY` are
-    not in it. The tables on this page are complete.
+    The template does not list every variable: for example, `ABUSE_DB_PATH`,
+    `GEOIP_DIR` and `METRICS_ONLY` are not in it. Use the tables on this page.
 
 ## CrowdSec LAPI
 
@@ -29,7 +28,7 @@ fully trust, and keep certificate verification enabled.
 
 | Variable | Default | Description |
 |---|---|---|
-| `HOSTNAME_OVERRIDE` | — | Public reporting identity shown in the "Reported by" line of the mail text; it is not part of the X-ARF report |
+| `HOSTNAME_OVERRIDE` | — | Public reporting identity shown in the "Reported by" line of the mail text; with InfluxDB also the measurement name. It is not part of the X-ARF report and does not change the `host` tag of metric points |
 
 !!! tip "Prefer a fixed `HOSTNAME_OVERRIDE`"
     A fixed value is the reliable choice for a stable reporting identity.
@@ -82,33 +81,30 @@ Configured whitelisted ASNs:
 ```
 
 !!! note "`unknown` means the ASN is not in the database"
-    The table is printed after the GeoIP step, so the ASN database is guaranteed
-    to be on disk by then. A remaining `unknown` is a genuine miss, not a
-    startup-ordering artefact.
+    The local GeoLite2 ASN database has no provider name for this number.
 
-Matching is done on bare digits, so `AS8881` in `settings.env` and CrowdSec's
-`8881` are the same entry. Parsing is deliberately strict: a malformed value is
-rejected rather than digit-scraped, because `AS12foo34` must not silently
-whitelist AS1234.
+`AS8881` in `settings.env` matches CrowdSec's `8881`.
 
 ## Derived values
 
-These variables no longer exist. A value still set in the environment is ignored, and the
-reporter logs one warning per variable at startup.
+The reporter derives these values itself. The former variables are ignored, and
+the reporter logs one warning at startup for each one that is still set.
 
-| Former variable | Now derived from |
+| Former variable | What happens now |
 |---|---|
-| `CROWDSEC_LAPI_TIMEOUT` | Ten times the measured LAPI login round trip, between 10 and 120 seconds |
-| `CROWDSEC_FETCH_ALERT_DETAILS` | Details are always fetched; alerts without them would lose events in the report |
-| `CROWDSEC_DETAIL_LIMIT` | The number of detail requests that fits a quarter of the run interval at four times the measured round trip, between 100 and 10000 |
-| `PUBLIC_IP_DETECTION` | Detection always runs and falls back to the local address when it finds nothing |
+| `CROWDSEC_LAPI_TIMEOUT` | Ten times the measured LAPI login time, between 10 and 120 seconds |
+| `CROWDSEC_FETCH_ALERT_DETAILS` | Alert details are always fetched |
+| `CROWDSEC_DETAIL_LIMIT` | As many detail requests as fit a quarter of the run interval, between 100 and 10000 |
+| `PUBLIC_IP_DETECTION` | Detection always runs and falls back to the local address |
 | `SLEEP_BETWEEN_MAILS`, `MAIL_CHUNK_SIZE`, `SLEEP_BETWEEN_CHUNKS` | Send pacing, see above |
 | `AUTOWHITELIST_INTERVAL` | A sixth of the run interval, between 300 and 3600 seconds |
-| `PENDING_REAP_MINUTES` | Twice the worst-case duration of one send |
-| `INFLUXDB_PORT`, `INFLUXDB_USE_HTTPS`, `QUESTDB_PORT`, `QUESTDB_USE_HTTPS` | The backend URL, see below |
+| `PENDING_REAP_MINUTES` | Twice the worst-case duration of one send, at least 10 minutes |
 
-The run interval is the one from `RUN_EVERY_HOUR` or `RUN_INTERVAL`, `21600` seconds when neither is
-set. The bounds are a safety net; the measurement decides inside them.
+`INFLUXDB_PORT`, `INFLUXDB_USE_HTTPS`, `QUESTDB_PORT` and `QUESTDB_USE_HTTPS` are
+deprecated but still used where the backend URL leaves the port or scheme open.
+
+The run interval is the one from `RUN_EVERY_HOUR` or `RUN_INTERVAL`, or `21600`
+seconds when neither is set.
 
 ## DNS and Abusix
 
@@ -120,13 +116,11 @@ resolver and no public fallback.
 
 | Variable | Default | Description |
 |---|---|---|
-| `DB_RETENTION_DAYS` | unset: the `QUESTDB_TTL` in days with `METRICS_BACKEND=questdb` (at least 30), otherwise `365` | Age in days after which report details are deleted; `0` disables cleanup. The keys of handled reports are kept permanently, see [Retention](delivery.md#how-long-handled-bans-are-remembered) |
+| `DB_RETENTION_DAYS` | unset: the `QUESTDB_TTL` in days with `METRICS_BACKEND=questdb` (between 30 and 3650), otherwise `365` | Age in days after which report details are deleted; `0` disables cleanup. The keys of handled reports are kept permanently, see [Retention](delivery.md#how-long-handled-bans-are-remembered) |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
 
-The age at which a crashed `pending` claim is reaped is not a setting: it is twice the longest time
-one send can take, computed from the SMTP timeout, the retry count and the backoff (at least 10
-minutes). See [Delivery Guarantees](delivery.md) for what reaping does — and deliberately does not
-— retry.
+A report interrupted by a crash is marked `unknown_send_state` after at least 10 minutes and is not
+sent again; see [Delivery Guarantees](delivery.md).
 
 ## Storage paths
 
@@ -144,10 +138,15 @@ must be version **10 or newer**: the reporter checks `SELECT build()` before sen
 any mail or writing anything and exits `1` otherwise, keeping the outbox intact.
 Older data is not migrated.
 
-`INFLUXDB_URL` and `QUESTDB_URL` carry scheme and port: `https://host:8086`, `http://host:9000`. A
-bare host means HTTPS on 443 for InfluxDB and HTTP on 9000 for QuestDB; an `https://` URL without a
-port uses 443. A path is ignored and any other scheme stops startup. A leftover `*_PORT` or
-`*_USE_HTTPS` still fills a part the URL leaves open and logs a deprecation warning.
+`INFLUXDB_URL` and `QUESTDB_URL` carry scheme and port: `https://host:8086`, `http://host:9000`.
+
+| URL form without a port | InfluxDB | QuestDB |
+|---|---|---|
+| `https://host` | 443 | 443 |
+| `http://host` | 8086 | 9000 |
+| `host` (no scheme) | HTTPS, 443 | HTTP, 9000 |
+
+A path is ignored. Another scheme, or credentials, a query or a fragment in the URL, stop startup.
 
 See [Metrics Backends](../reference/metrics-backends.md) for the full variable
 list, the point schema, deduplication and retention. `QUESTDB_TTL` is validated
@@ -199,10 +198,6 @@ health limits from the schedule (see [Health Checks](../reference/health.md)).
 The former variables `HEALTHCHECK_MAX_AGE_SECONDS`, `API_HEARTBEAT_MAX_AGE_SECONDS`,
 `METRICS_HEARTBEAT_MAX_AGE_SECONDS`, `API_HEARTBEAT_INTERVAL` and `METRICS_INTERVAL`
 are ignored with one warning each in the log.
-
-!!! note "Adding a variable means updating two files"
-    A new or renamed variable has to appear in `settings.env.example` and, if it
-    has a default, in the `ENV` block of the Dockerfile.
 
 ## Secrets
 

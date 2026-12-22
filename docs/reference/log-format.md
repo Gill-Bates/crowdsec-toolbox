@@ -23,5 +23,7 @@ it needs a TTY and `TERM` other than `dumb`, so `docker logs` output is plain te
 
 ## Banners
 
-The start banner is the only multi-line output. It has no blank lines around it.
-A release notice line follows it (`A new version is available: ...` or `Your version is up to date.`). It is printed like the banner, independent of the log level, and is omitted when GitHub cannot be reached, on a `dev` build, or when the version cannot be compared. A running version newer than the latest release reports `Your version (vX) is newer than the latest release.`
+The start banner is the only multi-line output and ends with a blank line. When a
+newer release exists, a line `A new version is available: ...` follows it. It is
+printed independent of the log level. Nothing is printed when the version is up to
+date, when GitHub cannot be reached or on a `dev` build.

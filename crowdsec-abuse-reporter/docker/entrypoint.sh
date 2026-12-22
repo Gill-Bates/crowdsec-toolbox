@@ -201,15 +201,23 @@ require_positive_integer() {
 _terminate_children() {
     # A second stop signal must not re-enter while children are being reaped.
     trap '' TERM INT
-    local pid
+    local pid attempts=0
+    local -a groups=()
     # `jobs -p` also covers a helper forked but not yet registered when the signal arrived;
     # `wait` below would otherwise block on its endless loop.
     for pid in "${_MAIN_PID}" "${_SLEEP_PID}" "${_HELPER_PIDS[@]}" $(jobs -p); do
         if [ -n "${pid}" ]; then
             kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
+            groups+=("${pid}")
         fi
     done
     wait 2>/dev/null || true
+    # `wait` covers direct children only; a helper's child may still be exiting (bounded to 5 s).
+    for pid in "${groups[@]}"; do
+        while kill -0 -- "-${pid}" 2>/dev/null && (( attempts++ < 50 )); do
+            sleep 0.1
+        done
+    done
 }
 
 _shutdown() {

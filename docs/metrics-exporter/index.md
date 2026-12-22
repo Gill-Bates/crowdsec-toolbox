@@ -19,8 +19,8 @@ same data again. See [Metrics Backends](../reference/metrics-backends.md#dedupli
 - A CrowdSec instance whose Local API is reachable over HTTP, plus watcher
   credentials
 - An InfluxDB 2.x write endpoint, or a **QuestDB 10 or newer** instance with
-  ILP-over-HTTP enabled (default port `9000`); other QuestDB versions are
-  rejected at startup with exit `1`
+  ILP-over-HTTP enabled (default port `9000`); older QuestDB versions make
+  every run exit `1` without writing
 - For a host run, Python 3.14 or newer; see [Installation](../getting-started/installation.md#crowdsec-metrics-exporter)
 
 ## Exit codes
@@ -28,7 +28,7 @@ same data again. See [Metrics Backends](../reference/metrics-backends.md#dedupli
 | Code | Meaning |
 |---|---|
 | `0` | Success, including a run that found nothing new to export |
-| `1` | The LAPI fetch or a backend write failed (including a rejected TLS handshake); for QuestDB, the server is older than QuestDB 10 (nothing is written), the deduplication gate could not be verified (nothing is written) or a configured `QUESTDB_TTL` could not be set (the data is kept and not sent again); or the data is incomplete: event details could not be fetched, the alert fetch hit its ceiling, an alert or event has no usable timestamp, or an alert or decision has a missing or invalid `id` and was skipped. Valid records are still exported, but the heartbeat is not refreshed. |
+| `1` | The configuration is invalid; the LAPI fetch or a backend write failed (including a rejected TLS handshake); for QuestDB, the server is older than QuestDB 10 (nothing is written), the deduplication gate could not be verified (nothing is written) or a configured `QUESTDB_TTL` could not be set (the data is kept and not sent again); or the data is incomplete: event details could not be fetched, the alert fetch hit its ceiling, an alert or event has no usable timestamp, or an alert or decision has a missing or invalid `id` and was skipped. Valid records are still exported, but the heartbeat is not refreshed. |
 
 Cron and the container health check both see this exit code.
 

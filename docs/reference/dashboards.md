@@ -15,35 +15,19 @@ its filters and aggregations in QuestDB.
 
 !!! warning "Grafana 13 and the QuestDB plugin"
     The dashboards use the **v2 dashboard schema**
-    (`dashboard.grafana.app/v2`). Grafana validates that schema against its CUE
-    definition on import, so an older release rejects them outright rather than
-    ignoring an unsupported field.
-
-    The metrics dashboard targets the
+    (`dashboard.grafana.app/v2`) and target Grafana 13. An older release rejects
+    them on import. All dashboards need the
     [QuestDB data source plugin](https://grafana.com/grafana/plugins/questdb-questdb-datasource/).
 
-All three dashboards target Grafana 13 (`pluginVersion` 13.0.2).
+In the abuse dashboard, green means sent and red means failed.
 
-The abuse dashboard follows a deliberate visual hierarchy: a compact KPI header
-(height 4) above a dominant daily chart, with the detail table last. Colour is
-semantic only — green means delivered, red means failed, and everything that is
-merely a distribution stays neutral blue, so red actually stands out. The daily
-chart is **not** stacked, because when a failure happened matters more than its
-share of the day's total; `sent` is drawn at low fill opacity and `failed` at
-high, so failures dominate visually even when they are rare.
-
-The InfluxDB variants are placeholders:
-
-- `crowdsec-metrics-exporter/grafana/dashboard_influxdb2.todo` and
-  `crowdsec-abuse-reporter/grafana/dashboard_influxdb2.todo` — named `.todo`
-  rather than `.json` so that globbing `grafana/*.json` cannot pick up a file with
-  no dashboard content
+There are no InfluxDB dashboards; the `dashboard_influxdb2.todo` files are empty
+placeholders.
 
 ## Variables
 
-The metrics-exporter core dashboard and abuse-reporter dashboard expose the
-same five variables, built the same way, so a filter behaves identically in
-both:
+The metrics-exporter core dashboard and the abuse-reporter dashboard have the
+same five variables:
 
 | Variable | Purpose |
 |---|---|
@@ -58,11 +42,8 @@ rollup views and internal retention tables. Its default matches each tool's ship
 `QUESTDB_TABLE`. If one QuestDB instance contains several alert-like tables,
 select the one used by the dashboard.
 
-The core metrics and abuse dashboards match the host with
-`coalesce(nullif(host, ''), '(unknown)') IN (${host:sqlstring})`, so points
-written before the `host` tag existed group under `(unknown)` and remain
-selectable instead of disappearing. The `scenario` and `country` filters follow
-the same `coalesce(nullif(...), '(unknown)') IN (...)` pattern.
+Points without a host, scenario or country, such as points written before the
+`host` tag existed, appear as `(unknown)` and can be selected in the filters.
 
 ## Optional event dashboard
 

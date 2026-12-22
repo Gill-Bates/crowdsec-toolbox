@@ -10,10 +10,10 @@ The container is healthy while all of these hold:
 
 | Signal | Stale after |
 |---|---|
-| The last successful report run (`/data/heartbeat`) | run interval + maximum jitter + 7200 s (`28800` s at the 6 h default) |
+| The last successful report run (`/data/heartbeat`) | run interval + maximum jitter + 7200 s (`29100` s at the 6 h default) |
 | The last CrowdSec connection check (`/data/api_heartbeat`, every 300 s) | 700 s |
 | The last metrics snapshot, only when a metrics backend is enabled | 900 s |
-| The background loops are running | always checked |
+| The background loops are running | always checked; the metrics loop only with a metrics backend |
 
 The limits are derived from your schedule and cannot be configured. The check runs
 every 5 minutes with a 7 minute start period and 3 retries.

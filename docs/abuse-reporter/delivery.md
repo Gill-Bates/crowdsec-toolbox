@@ -23,7 +23,8 @@ never reported again.
 | The SMTP connection breaks after the transfer started | The report is marked `unknown_send_state` and is **never** retried | Same as above |
 | All recipients refuse the mail | The report is marked `failed` and is tried again on the next run | Nothing |
 | Some recipients refuse the mail | The report counts as delivered | Nothing |
-| The abuse contact cannot be found | The ban is skipped and looked up again on the next run | Nothing |
+| The contact lookup fails (DNS error) | The ban is skipped and looked up again on the next run | Check DNS if it persists |
+| No abuse contact is registered | The ban is skipped. The answer is remembered for the whole network (IPv4 `/24`, IPv6 `/48`) for 7 days | Nothing |
 
 !!! danger "Why an interrupted send is not retried"
     The mail may already have been accepted before the crash or the connection loss.

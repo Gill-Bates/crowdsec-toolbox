@@ -72,19 +72,16 @@ lets ruff resolve imports across the whole repository in one pass.
 - **Keep changes scoped to one tool.** Do not refactor across the toolbox.
 
 !!! danger "The duplication is intentional"
-    `config.py` and friends exist separately in both tools on purpose, so each
-    deploys and upgrades independently. Do not extract them into a shared package.
-    The exceptions are the external `gillbates-*` packages of `Gill-Bates/python-libraries`
-    (pinned by tag, listed in each tool's `[project].dependencies`): logging, shutdown handling and
-    the InfluxDB and QuestDB clients and the LAPI client in both tools, SMTP delivery, GeoIP
-    and public-IP detection in the abuse reporter. For local
-    development install the packages editable, as shown above.
+    `config.py` and friends exist separately in both tools, so each deploys and
+    upgrades independently. Do not extract them into a shared package. Shared code
+    lives only in the external `gillbates-*` packages of `Gill-Bates/python-libraries`,
+    pinned by tag in each tool's `[project].dependencies`.
 
 ## Adding a dependency
 
-Add it to the `default` group in that tool's own `pyproject.toml`. Never create a per-tool
-`requirements.txt` — CI rejects one, since it would give the manual build in
-the root `setup.conf` and the tool's own manifest two dependency sets to disagree about.
+Add a public runtime dependency to the `default` group in that tool's own `pyproject.toml`,
+a `gillbates-*` package to `[project].dependencies`, and update the tool's `uv.lock`.
+Never create a per-tool `requirements.txt`; CI rejects one.
 
 ## Adding a configuration variable
 
@@ -101,7 +98,7 @@ ruff format --check .  # formatting is enforced too
 ```
 
 Ruff is the single linter and formatter (line length 120, strict `select` set, each
-ignore justified in the manifest). The shared rules live in the root `ruff.toml` (including the
+ignore justified where it is configured). The shared rules live in the root `ruff.toml` (including the
 deliberate `BLE001` ignore). Each tool's `pyproject.toml` extends it with
 `extend = "../ruff.toml"` and keeps only its own per-file ignores; `.github/scripts/ruff.toml`
 extends it for the CI helper scripts. Ruff discovers those per-directory configs itself, so a

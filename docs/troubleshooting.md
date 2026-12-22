@@ -34,7 +34,7 @@ A warning, not a failure. The container drops all capabilities except `CHOWN`,
 `0700` directory left by an older image or created on the host). `chown -R`
 skips it and names it, up to five paths. The abuse reporter does not use that
 subdirectory: its files (`abuse_alerts.db`, its WAL/SHM files, `heartbeat`,
-`api_heartbeat`) live directly in `/data`, which stays writable for uid `10001`.
+`api_heartbeat`, `metrics-outbox.db`) live directly in `/data`, which stays writable for uid `10001`.
 
 Find the culprit on the host (adjust the bind-mount path):
 
@@ -115,17 +115,17 @@ Timeouts are built in: 3 seconds per query and 5 seconds per lookup in total.
 
 Work through these in order:
 
-1. `METRICS_ONLY=true` exports points and sends **no mail** by design. The
-   container's metrics loop sets it.
+1. `METRICS_ONLY=true` in your settings exports points and sends **no mail**.
 2. The ban may already have been reported. The `(AlertId, IPAddress)` pair is
    reported at most once — see [Delivery Guarantees](abuse-reporter/delivery.md).
-3. The source ASN may be in `WHITELISTED_ASN`, the source IP inside `WHITELISTED_NETWORKS`, or the ASN may be the host's own one added by `AUTOWHITELIST`.
-4. The contact lookup may have failed for that IP.
+3. Another address of the same IPv4 `/24` or IPv6 `/48` was reported in the last 30 days.
+4. The source ASN may be in `WHITELISTED_ASN`, the source IP inside `WHITELISTED_NETWORKS`, or the ASN may be the host's own one added by `AUTOWHITELIST`.
+5. The contact lookup may have failed, or no abuse contact is registered (remembered for 7 days).
 
 ### Reports stuck in `pending`, then `unknown_send_state`
 
-Expected after a crash. A `pending` row left by a crash is reaped after
-`PENDING_REAP_MINUTES` into the terminal state `unknown_send_state` and is
+Expected after a crash. A report left `pending` by a crash is marked
+`unknown_send_state` by a later run, after at least 10 minutes, and is
 **never** retried.
 
 !!! danger "This is not a bug to fix"
@@ -171,23 +171,25 @@ Check the log for the cause. If it says `QuestDB dedup ... could not be verified
 nothing was written and the outbox keeps every point: fix the table (WAL table,
 the abuse-report upsert keys; see
 [Metrics Backends](reference/metrics-backends.md#questdb)) and the next run sends
-the outbox. A `QuestDB TTL ... could not be applied` means the points were
-delivered and are not resent.
+the outbox. A `QuestDB retention (...) could not be applied` message means the
+points were delivered and are not resent.
 
-Otherwise the spool has reached 90% of its row bound, so the next prune would
-start discarding points. Fix the backend connectivity; the spool drains by itself
-once the backend answers. Raising the bound only buys time.
+The run also exits `1` when the backend refuses the write (check credentials and
+target), rejects the data for good (the batch is discarded), or the outbox has
+reached 90% of its row limit, so that the next cleanup would discard points. Fix
+the backend; the outbox drains by itself once the backend accepts writes. The
+limits cannot be configured.
 
-Inspect the backlog directly:
+Inspect the backlog on the Docker host:
 
 ```bash
-sqlite3 docker/data/abuse_alerts.db \
-  "SELECT COUNT(*), MIN(created_at), MAX(created_at) FROM metrics_outbox;"
+sudo sqlite3 docker/data/metrics-outbox.db \
+  "SELECT COUNT(*), datetime(MIN(enqueued_us)/1000000, 'unixepoch'), datetime(MAX(enqueued_us)/1000000, 'unixepoch') FROM records;"
 ```
 
 ### The InfluxDB exporter warns about its connection
 
-Plain HTTP (`INFLUXDB_USE_HTTPS=false`) and `INFLUXDB_VALIDATE_CERTIFICATE=false`
+Plain HTTP (an `http://` `INFLUXDB_URL`) and `INFLUXDB_VALIDATE_CERTIFICATE=false`
 only log a warning; the run continues. The exporter has no TLS self-test and no
 prompt, so it behaves the same under cron. A server that rejects the TLS handshake
 fails the write and the run exits `1`.
@@ -214,17 +216,17 @@ The server did not answer `SELECT build()` with a usable version: it is
 unreachable, rejected the credentials (HTTP 401/403), answered with an error or
 is not a QuestDB `/exec` endpoint. This is a connection problem, not a version
 problem. A WARNING `QuestDB version not readable: …` just before names the
-cause. A common one is `QUESTDB_USE_HTTPS=false` against a TLS port such as
-443; set it to `true`. Nothing is written and the run exits `1` as for an
+cause. A common one is plain HTTP against a TLS port such as
+443; use an `https://` URL in `QUESTDB_URL`. Nothing is written and the run exits `1` as for an
 unsupported version.
 
 ### QuestDB startup abort
 
-`QUESTDB_URL` must be a **bare host name** — no scheme, no port, no path. The
-scheme comes from `QUESTDB_USE_HTTPS` and the port from `QUESTDB_PORT`.
+A `Config Error:` line names the variable that stopped the startup. Write
+`QUESTDB_URL` as `http://host:port` or `https://host:port`, without credentials or
+query. The exporter also rejects a path.
 
-An unrecognised `METRICS_BACKEND` aborts startup in both tools, an unrecognised
-`LOG_LEVEL` in the exporter only.
+An unrecognised `METRICS_BACKEND` or `LOG_LEVEL` aborts startup in both tools.
 
 ### Duplicate rows accumulate in QuestDB
 
@@ -270,8 +272,8 @@ non-country codes `AP`/`ZZ` display as 🌐 by design.
 
 ### The map is blank or stays dark in light mode
 
-The basemap is Esri's Dark Gray Canvas, so the browser must reach
-`services.arcgisonline.com`. It staying dark in Grafana's light theme is a known
+The map in the exporter dashboard uses Esri's Dark Gray Canvas, so the browser
+must reach `services.arcgisonline.com`. It staying dark in Grafana's light theme is a known
 tradeoff — see [Grafana Dashboards](reference/dashboards.md#the-map).
 
 ## GeoIP
@@ -296,7 +298,7 @@ A GeoIP **cold start** with no usable database is a hard failure and exits `1`.
 
 ### The databases never get newer
 
-!!! note "Rebuild the image to move the baseline forward"
+!!! note "Pull a newer image to move the baseline forward"
     The runtime copy lives on tmpfs and is discarded on container stop, so every
     start begins from the image baseline and re-checks the mirror. See
     [GeoIP Databases](abuse-reporter/geoip.md).

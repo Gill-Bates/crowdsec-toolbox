@@ -1,13 +1,13 @@
 # Metrics Backends
 
-Both tools can write to InfluxDB 2.x or QuestDB, using the same variables and the
-same line-protocol payload. For the exporter this is its purpose; for the abuse
+Both tools can write to InfluxDB 2.x or QuestDB, using the same variable names and
+the same line-protocol payload. For the exporter this is its purpose; for the abuse
 reporter it is optional and off by default.
 
 | | crowdsec-abuse-reporter | crowdsec-metrics-exporter |
 |---|---|---|
 | `METRICS_BACKEND` default | `none` | `influxdb2` |
-| Default table | `crowdsec-abuse` | `crowdsec` |
+| Default QuestDB table (`QUESTDB_TABLE`) | `crowdsec-abuse` | `crowdsec` |
 | What a point represents | one sent or failed report | one alert (or one event) |
 
 Any other value aborts at startup; `none` exists only in the abuse reporter.
@@ -20,9 +20,8 @@ table and columns on first write.
 
 Write behaviour you will notice:
 
-- The InfluxDB write uses TLS 1.2 to 1.3 with the configured cipher list, sends at
-  most 5000 lines per request and counts only HTTP 204 as stored. Any other answer
-  fails the run.
+- InfluxDB writes over HTTPS use TLS 1.2 or 1.3 with a fixed cipher list. Only
+  HTTP 204 counts as stored.
 - InfluxDB cannot store a tag value with a backslash before a separator or at its
   end. The exporter skips that alert or event with a warning and exits `1`; the
   abuse reporter replaces such a backslash with `/` and keeps the point.
@@ -46,14 +45,15 @@ Write behaviour you will notice:
 
 === "Metrics exporter"
 
-    Each alert becomes one point, tagged with the host identity, source IP,
-    scenario and the AS/country enrichment. With `EVENTS_ENABLED=true` a second
+    Each alert becomes one point, tagged with the source IP, scenario and the
+    AS/country enrichment. QuestDB adds a `host` tag; InfluxDB uses the host name
+    as the measurement. With `EVENTS_ENABLED=true` a second
     pass writes one point per event into a separate table — see
     [Per-Event Export](../metrics-exporter/events.md).
 
     !!! warning "`abuse_email` is a placeholder"
-        The exporter's `get_abuse_contact()` is a stub returning a constant
-        address for every IP. The field carries no real information.
+        The exporter writes the constant `abuse@example.com` for every IP. The
+        field carries no real information.
 
 ## Deduplication
 
@@ -88,35 +88,26 @@ not contain a version does the same, with a different reason in the same line
 ```
 
 The reporter performs the same check before any mail is sent, in `METRICS_ONLY`
-snapshots and before every outbox flush. Its SQLite outbox is never discarded
+snapshots and before every outbox flush. If the check fails at the start of a
+report run, the run exits `1` and sends no mail. Its SQLite outbox is never discarded
 for this reason: the points stay until the server is QuestDB 10 or newer. The check
 does not apply to `influxdb2` or `none`. In the container loop the next run
 repeats the check, so upgrading the server is enough to recover.
 
-Deduplication must be declared, because ILP auto-creates tables as **append-only**. The
-exporter therefore does not write first and repair afterwards: before the first
-write of each table it runs `CREATE TABLE IF NOT EXISTS ... WAL DEDUP UPSERT
-KEYS(...)` with only the key columns (ILP adds the others),
-`ALTER TABLE ... DEDUP ENABLE UPSERT KEYS(...)`, and reads the result back from
-`tables()`, `table_columns()` and `SHOW CREATE TABLE`. The table must be a WAL
-table with dedup on and exactly the expected key set in UPSERT mode. If that
-cannot be verified, for example because another tool owns the table with other
-keys, nothing is written and the run exits `1`. Transport errors, 5xx and 429 are
-retried a few times with backoff; any other 4xx is final.
+QuestDB tables created through line protocol are **append-only** unless
+deduplication is declared. Before the first write of each table, both tools create
+the table if needed, run `ALTER TABLE ... DEDUP ENABLE UPSERT KEYS(...)` and read
+the result back. The table must be a WAL table with dedup on and exactly the keys
+listed below. If that cannot be verified, for example because another tool owns
+the table with other keys, nothing is written and the run exits `1`.
 
-The abuse reporter applies the same gate to its table, once per process before
-the first write; the `METRICS_ONLY` snapshot loop passes it as well. If it fails,
-nothing is written and the reporter keeps **every** row in its SQLite outbox,
-which is the only durable copy. The run exits `1` at once, not only at outbox
-saturation. This is a configuration failure and is reported separately from an
-unreachable backend, which stays a deferred batch with exit `0`. The next run
-repeats the gate and sends the outbox when it passes.
+When this check fails in the abuse reporter, it keeps **every** point in its SQLite
+outbox, which is the only durable copy, and the run exits `1`. The next run
+repeats the check and sends the outbox when it passes.
 
 Two outcomes are kept apart in the log and in the result: *data written* and
 *database correctly configured*. After a successful write, a `QUESTDB_TTL` or rollup that
-cannot be set up exits `1` as well, but the data stays stored and is not sent again.
-The reporter behaves the same: rows already
-acknowledged leave the outbox and are not resent for a failed TTL. A failed
+cannot be set up exits `1` as well, but the data stays stored and is not sent again. A failed
 rollup keeps the full raw TTL, so no data is lost. A rollup that is still
 refreshing also keeps the full raw TTL, but does not fail the run.
 
@@ -133,8 +124,8 @@ refreshing also keeps the full raw TTL, but does not fail the run.
 
 #### The alert table's key is not exact
 
-Because `alert_id` is unavailable as a key, two distinct alerts that agree on
-host, IP, scenario, AS and country *and* carry the same timestamp collapse into
+Because `alert_id` is unavailable as a key, two distinct exporter alerts that agree
+on host, IP, scenario, AS and country *and* carry the same timestamp collapse into
 one row.
 
 In practice, alerts agreeing on all of those are the same alert. The case that
@@ -156,13 +147,9 @@ table above):
    table above, and copy the rows with `INSERT INTO new SELECT * FROM old`; the
    upsert keys collapse the duplicates.
 3. Rename the old table out of the way and the new one to the original name.
-4. When downsampling is on, drop the rollup view of the table. The view name
-   hashes only the prefix, interval, dimensions, projections, and refresh mode
-   (not the base table identity), while the retention engine queries
-   `materialized_views()` with `WHERE base_table_name = <table>`. After the
-   rename, `CREATE MATERIALIZED VIEW IF NOT EXISTS` keeps any existing global
-   view with that name bound to the renamed old table. Dropping the old view
-   lets the next write create a view on the swapped table.
+4. When downsampling is on, drop the rollup view of the table. The view name does
+   not depend on the base table, so the existing view stays bound to the renamed
+   old table. After the drop, the next write creates a view on the new table.
 5. Start the tool and check that the gate reports dedup as verified.
 
 ## Retention
@@ -219,21 +206,18 @@ table ([Materialized views](https://questdb.com/docs/concepts/materialized-views
 `<table>_rollup_<interval>_v<definition hash>`, so a later definition change
 creates a new view. Upgrading keeps the old views under their existing names. New views fill from the raw rows still available in QuestDB.
 
-After a successful write, the retention engine creates missing views, sets their TTL
-and waits for the views to reach the write's base-table transaction before applying
-the shorter raw TTL. A pending view keeps the full raw window where the tool owns
-the TTL. A retention failure exits with status `1` after the write.
+After a successful write, the tool creates missing views, sets their TTL and waits
+until the views contain the written rows before it applies the shorter raw TTL. A
+pending view keeps the full raw window where the tool manages the TTL. A retention
+failure exits with status `1` after the write.
 
-The engine changes a TTL only when there is no TTL yet or its own ledger confirms
-ownership. TTLs from an earlier deployment without a matching ledger entry stay in
-force. Switching a profile off restores the configured window only when the engine
-owns the raw TTL. Previously expired rows remain unavailable in the raw table.
+The tools change a TTL only when there is none yet or when they set it themselves,
+as recorded in the retention ledger below. TTLs from an earlier deployment without
+a ledger entry stay in force. Switching a profile off restores the configured
+window only when the tool manages the raw TTL. Previously expired rows remain unavailable in the raw table.
 
-The events table is deliberately excluded. QuestDB requires a materialized
-view's non-aggregate columns to be a subset of the base table's `DEDUP` keys,
-and those keys are the per-event identity (`host`, `alert_id`, `event_seq`),
-which a rollup cannot group by usefully. The events table therefore keeps full
-resolution for the whole `QUESTDB_TTL` window.
+The events table has no rollup. It keeps full resolution for the whole
+`QUESTDB_TTL` window.
 
 ### The effective retention is queryable
 
@@ -253,12 +237,12 @@ Check `tables()` for the actual TTL when the ledger has no managed value.
 
 ## Write behaviour and failure
 
-All points of a run are written in **one request at the end of the run**, even
-after an interrupt.
+The points of a run are written **at the end of the run**, even after an
+interrupt.
 
 | Tool | A failed write means |
 |---|---|
-| Abuse reporter | Backend unreachable: points stay in the SQLite outbox and are re-sent on the next run; the run still exits `0`. QuestDB dedup not verifiable or QuestDB older than 10: nothing is written, the outbox is kept, the run exits `1`. |
+| Abuse reporter | Backend unreachable during the write: points stay in the SQLite outbox and are re-sent on the next run; the run still exits `0`. QuestDB unreachable at the start check, older than 10, or dedup not verifiable: nothing is written, the outbox is kept, the run exits `1`. |
 | Metrics exporter | Run exits `1`. The next run re-sends the same data. |
 
 ## Durability: the outbox
@@ -302,13 +286,26 @@ replaces them anyway. A failed snapshot exits `1`.
 
 ## Variable reference
 
-The variables are identical for both tools (`QUESTDB_DOWNSAMPLING` is described under Retention):
+Both tools use these names (`QUESTDB_DOWNSAMPLING` is described under Retention):
 
 | Variable | Applies to |
 |---|---|
 | `METRICS_BACKEND` | both backends |
 | `INFLUXDB_URL`, `INFLUXDB_PORT`, `INFLUXDB_USE_HTTPS`, `INFLUXDB_VALIDATE_CERTIFICATE`, `INFLUXDB_ORGANIZATION`, `INFLUXDB_BUCKET`, `INFLUXDB_TOKEN` | `influxdb2` |
 | `QUESTDB_URL`, `QUESTDB_PORT`, `QUESTDB_USE_HTTPS`, `QUESTDB_VALIDATE_CERTIFICATE`, `QUESTDB_TABLE`, `QUESTDB_TTL`, `QUESTDB_DOWNSAMPLING`, `QUESTDB_TOKEN`, `QUESTDB_USERNAME`, `QUESTDB_PASSWORD` | `questdb` |
+
+`INFLUXDB_PORT`, `INFLUXDB_USE_HTTPS`, `QUESTDB_PORT` and `QUESTDB_USE_HTTPS` are
+deprecated. Put scheme and port into the URL. The tools differ for a URL without a
+port, so always set it:
+
+| URL without a port | crowdsec-abuse-reporter | crowdsec-metrics-exporter |
+|---|---|---|
+| `https://host` | 443 | 443 |
+| `http://host`, InfluxDB | 8086 | 80 |
+| `http://host`, QuestDB | 9000 | 80 |
+
+The reporter still applies a leftover `*_PORT` value here; the exporter applies it
+only to a URL without a scheme.
 
 Full descriptions: [exporter](../metrics-exporter/configuration.md) ·
 [abuse reporter](../abuse-reporter/configuration.md#metrics-backend).

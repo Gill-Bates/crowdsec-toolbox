@@ -7,20 +7,18 @@ cd crowdsec-abuse-reporter && python -m pytest
 cd crowdsec-metrics-exporter && python -m pytest
 ```
 
-!!! note "The exporter suite is small on purpose"
-    `crowdsec-metrics-exporter/tests/` holds offline tests: config parsing and
-    validation, line-protocol escaping, the rule that dedup keys are tags, LAPI
-    fetch completeness and the QuestDB dedup gate against an in-memory fake. A
-    real run needs a reachable CrowdSec instance and a live backend, so there is
-    no local smoke test and no test may use the network. The rest of this page
-    describes the abuse reporter's suite.
+!!! note "Exporter suite"
+    `crowdsec-metrics-exporter/tests/` holds offline tests: configuration, derived
+    values, the entrypoint, line protocol, LAPI fetch completeness and the QuestDB
+    dedup gate against an in-memory fake. A real run needs a reachable CrowdSec
+    instance and a live backend, so there is no local smoke test and no test may
+    use the network. The rest of this page describes the abuse reporter's suite.
 
 ## What the suite is for
 
 The tests are `unittest`-style classes executed with pytest — there are no pytest
-fixtures. Their focus is **regression hardening**: most cases pin down a specific
-safety, security or idempotency property that was reasoned about once and must not
-silently regress. They are not broad functional coverage.
+fixtures. Most cases pin a specific safety, security or idempotency property; they
+are not broad functional coverage.
 
 | File | Covers |
 |---|---|

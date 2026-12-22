@@ -74,9 +74,6 @@ a random jitter, so run time does not shift the cadence. A run that outlasts its
 interval skips the missed slots (a warning names how many) instead of catching
 up.
 
-With `EVENTS_ENABLED=true`, the exporter entrypoint warns if `EVENTS_SINCE` is shorter than the
-interval plus the maximum jitter, because events could then fall between two runs.
-
 ### Container restart and shutdown
 
 | Setting | Reporter behavior |
@@ -102,6 +99,7 @@ The exporter uses the same pattern: `restart: always`, `tini` as PID 1, and
     | Path | Contents |
     |---|---|
     | `data/abuse_alerts.db` | The record of reports already sent |
+    | `data/metrics-outbox.db` | Metrics points the backend has not accepted yet (only with a metrics backend) |
     | `data/heartbeat` | Refreshed only after an exit-0 main run |
     | `data/api_heartbeat` | Written by the background LAPI heartbeat loop |
 
@@ -113,8 +111,8 @@ The exporter uses the same pattern: `restart: always`, `tini` as PID 1, and
 
 === "crowdsec-metrics-exporter"
 
-    Keeps **no state at all**. There is no `./data` bind mount and no volume.
-    The only runtime file is the heartbeat, at the fixed path `/tmp/state` on the
+    Keeps **no persistent state**. There is no `./data` bind mount and no volume.
+    Its runtime files, such as the heartbeat in `/tmp/state`, live on the
     container's tmpfs.
 
     Deduplication happens in the backend, so nothing has to survive container
@@ -130,6 +128,11 @@ reach:
 - the CrowdSec LAPI (both tools)
 - the SMTP server and the Abusix DNS zone (abuse reporter)
 - InfluxDB 2.x or QuestDB 10 or newer (exporter, and the reporter when metrics are enabled); an older QuestDB version makes the run exit `1`
+- `api.github.com` for the notice about a newer release shown at startup (both
+  tools); if it is unreachable, the notice is skipped
+- `github.com` for GeoIP database updates (abuse reporter)
+- public HTTPS and DNS services that echo your public IP address (abuse reporter,
+  for the reporting identity and `AUTOWHITELIST`)
 
 If CrowdSec runs in a separate Compose project, connect both projects to a
 shared external Docker network or set `CROWDSEC_LAPI_URL` to an address reachable
@@ -143,9 +146,9 @@ resolver fallback.
 
 Both Compose files mount the host's `/etc/hostname` read-only at
 `/run/host/hostname` so the `host` tag stays stable across container recreation.
-`HOSTNAME_OVERRIDE` takes precedence when set, and for the abuse reporter it is
-the supported way to keep the *reported* node identity stable regardless of the
-container's address.
+For the exporter, `HOSTNAME_OVERRIDE` takes precedence over that file. For the
+abuse reporter it sets the identity named in the report mail, not the `host` tag
+of its metric points.
 
 For the reporting identity of the abuse reporter, see
 [Reporting identity](../abuse-reporter/configuration.md#reporting-identity).

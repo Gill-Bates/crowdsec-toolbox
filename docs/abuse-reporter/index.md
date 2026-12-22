@@ -59,11 +59,12 @@ The container health check reports `unhealthy` while runs keep failing; see [Hea
 
 ## What it keeps
 
-The reporter stores its state in one SQLite file, `abuse_alerts.db`, in the data
-directory. It records which bans were already handled, so keep that file when you
-move the deployment; see [Delivery Guarantees](delivery.md). With a
+The reporter records which bans were already handled in the SQLite file
+`abuse_alerts.db` in the data directory, so keep that file when you move the
+deployment; see [Delivery Guarantees](delivery.md). With a
 [metrics backend](../reference/metrics-backends.md) enabled, the report details
-(recipient, scenario, error) go to the backend instead of the file.
+(recipient, scenario, error) go to the backend instead. Points the backend has not
+accepted yet wait in `metrics-outbox.db` next to it.
 
 ## Documentation
 

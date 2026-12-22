@@ -10,9 +10,8 @@ The pass reads `GET /v1/alerts?since=<window>` and writes one point per
 event into `EVENTS_TABLE`. The window is derived, see
 [Derived values](configuration.md#derived-values).
 
-Whether that response already embeds `events[]` depends on the CrowdSec version,
-so alerts that arrive without them are enriched individually via
-`GET /v1/alerts/{id}`. The event `meta` blocks carry the request details.
+Depending on the CrowdSec version, the exporter has to request the events of each
+alert separately, which adds one LAPI request per alert.
 
 ## Column schema
 

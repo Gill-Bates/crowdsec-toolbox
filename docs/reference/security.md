@@ -51,6 +51,9 @@ Neither tool listens on a port. Both only connect outward:
 | SMTP server | abuse reporter | TLS (STARTTLS) is always used |
 | Abusix DNS zone | abuse reporter | System resolver only, no public fallback |
 | InfluxDB / QuestDB | both, when enabled | TLS verification per `*_VALIDATE_CERTIFICATE` |
+| `api.github.com` | both | Release check for the start banner, cached for one hour in the containers. No setting disables it; a failed check is silent |
+| `github.com` and its download hosts | abuse reporter | GeoLite2 database updates from the P3TERX mirror; see [GeoIP Databases](../abuse-reporter/geoip.md) |
+| Public-IP services: Cloudflare, ipify, icanhazip (HTTPS), OpenDNS and Google DNS (port 53) | abuse reporter | Used while `HOSTNAME_OVERRIDE` is empty or `AUTOWHITELIST=true` (default). These services see the host's public IP |
 
 Plain HTTP and `INFLUXDB_VALIDATE_CERTIFICATE=false` only log a warning. A rejected
 TLS handshake fails the run.
@@ -65,4 +68,4 @@ TLS handshake fails the run.
 
 Abuse reports contain third-party IP addresses and the evidence for the ban. Set
 `HOSTNAME_OVERRIDE` explicitly, so the reporting identity in the mail is not a
-private container address.
+private address when public-IP detection fails.

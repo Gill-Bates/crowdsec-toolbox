@@ -43,9 +43,8 @@ Used when `METRICS_BACKEND=influxdb2`.
 
 !!! warning "Insecure transport only warns"
     An `http://` `INFLUXDB_URL` and `INFLUXDB_VALIDATE_CERTIFICATE=false` log a
-    warning on every run and do not stop it. The exporter contacts no third
-    party and never prompts; a TLS handshake the server rejects fails the write
-    and exits `1`.
+    warning on every run and do not stop it. A TLS handshake the server rejects
+    fails the write and exits `1`.
 
 ## QuestDB
 
@@ -59,7 +58,7 @@ migrated.
 | `QUESTDB_URL` | `localhost` | `http://` or `https://` URL with an optional port, such as `http://questdb.example.com:9000`; the port defaults to 443 (`https`) or 80 (`http`) |
 | `QUESTDB_VALIDATE_CERTIFICATE` | `true` | Validate the TLS certificate |
 | `QUESTDB_TABLE` | `crowdsec` | Table written to |
-| `QUESTDB_TTL` | `365d` | Validated and applied only when `METRICS_BACKEND=questdb`; `0` disables. If it cannot be set, the run exits `1` (data kept, not sent again) |
+| `QUESTDB_TTL` | `365d` | Validated and applied only when `METRICS_BACKEND=questdb`; `0` disables, any other value must be at least `1d`. If it cannot be set, the run exits `1` (data kept, not sent again) |
 | `QUESTDB_DOWNSAMPLING` | — | Downsampling profile for the alert table: empty (off), `low`, `medium` or `high`; any other value aborts at startup |
 | `QUESTDB_TOKEN` | — | Bearer token; takes precedence over username/password |
 | `QUESTDB_USERNAME` / `QUESTDB_PASSWORD` | — | HTTP basic auth, used only when `QUESTDB_TOKEN` is unset |
@@ -84,7 +83,7 @@ each profile keeps and what it drops.
 | Variable | Default | Description |
 |---|---|---|
 | `EVENTS_ENABLED` | `false` | Enable the second, per-event pass; only `true` or `false` (case-insensitive, surrounding whitespace ignored), anything else aborts with a `Config Error`. |
-| `EVENTS_TABLE` | `<QUESTDB_TABLE>_events` | Table/measurement for event points |
+| `EVENTS_TABLE` | `<QUESTDB_TABLE>_events` | QuestDB table for event points; must differ from `QUESTDB_TABLE`. InfluxDB always uses `<host name>_events` |
 
 See [Per-Event Export](events.md) before enabling this — the write amplification
 and table growth are substantial.
@@ -109,19 +108,26 @@ random start offset of the same size.
 
 ## Derived values
 
-These variables of earlier releases are no longer read. A value that is still set is
-named once in a startup warning (container) or on every run (direct host run).
+The exporter derives these values itself. The variables of earlier releases are
+no longer read; a value that is still set is named once in a startup warning
+(container) or on every run (direct host run).
 
-| Removed variable | Now derived from |
+| Removed variable | What happens now |
 |---|---|
-| `CROWDSEC_LAPI_TIMEOUT` | Starts at 10 s and doubles after each LAPI timeout, up to half the run interval (30 s to 300 s); the retry is logged. Other failures are not retried with a longer timeout. Each step makes up to 3 attempts, so an unresponsive LAPI holds a run for three times the sum of all steps (at least six times the upper limit) plus retry delays |
-| `REQUEST_TIMEOUT` | InfluxDB: 10 s plus the payload size at an assumed 128 KiB/s, at most half the run interval (30 s to 300 s). QuestDB: that upper bound |
-| `CROWDSEC_ALERT_LIMIT` | The LAPI client starts at its own default of 10000 and multiplies the limit until a response is shorter than the limit, which proves completeness; the ceiling is 100000 |
-| `EVENTS_SINCE` | Two runs plus jitter plus 5 min (at least 10 min, 1 h with `RUN_ONCE`, at most 30 d), capped by `QUESTDB_TTL` for QuestDB, because older events would be dropped again |
-| `INFLUXDB_PORT`, `INFLUXDB_USE_HTTPS`, `QUESTDB_PORT`, `QUESTDB_USE_HTTPS` | The scheme and port of the URL |
-| `RUN_EVERY_HOUR` | Still honored as an alias of `RUN_INTERVAL` with a deprecation warning; use `RUN_INTERVAL` in seconds |
+| `CROWDSEC_LAPI_TIMEOUT` | Starts at 10 s and doubles after each LAPI timeout, up to half the run interval (at least 30 s, at most 300 s). With retries, an unresponsive LAPI can hold a run for much longer than one timeout |
+| `REQUEST_TIMEOUT` | InfluxDB: grows with the size of the data, up to half the run interval (at least 30 s, at most 300 s). QuestDB: that upper bound |
+| `CROWDSEC_ALERT_LIMIT` | All alerts are fetched, up to 100000 |
+| `EVENTS_SINCE` | Two runs plus jitter plus 5 min (at least 10 min, 1 h with `RUN_ONCE`, at most 30 d). For QuestDB it does not exceed `QUESTDB_TTL` |
 
-`QUESTDB_TABLE` and `EVENTS_TABLE` keep their defaults and are read when set, but are no longer in the template.
+Deprecated variables are still honored and logged:
+
+| Deprecated variable | Use instead |
+|---|---|
+| `INFLUXDB_PORT`, `INFLUXDB_USE_HTTPS`, `QUESTDB_PORT`, `QUESTDB_USE_HTTPS` | Scheme and port in the URL; these apply only while the URL has no scheme |
+| `RUN_EVERY_HOUR` | `RUN_INTERVAL` in seconds. While set, `RUN_EVERY_HOUR` takes precedence |
+
+`QUESTDB_TABLE` and `EVENTS_TABLE` are commented out in the template and keep
+their defaults until you set them.
 
 ## Secrets
 
