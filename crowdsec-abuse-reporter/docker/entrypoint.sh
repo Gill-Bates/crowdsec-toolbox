@@ -141,10 +141,19 @@ check_data_writable() {
 check_data_writable
 
 # The sqlite toolkit's strict path policy refuses a database readable by group or
-# others; an existing file may still have mode 0644.
-if [ -f "$ABUSE_DB_PATH" ] && [ ! -L "$ABUSE_DB_PATH" ]; then
-    chmod 0600 "$ABUSE_DB_PATH" || log WARNING entrypoint "could not set mode 0600 on $ABUSE_DB_PATH; the database may be refused"
-fi
+# others; existing DB, outbox, and WAL/SHM sidecars may still have mode 0644.
+db_dir="$(dirname "$ABUSE_DB_PATH")"
+for db_file in \
+    "$ABUSE_DB_PATH" \
+    "$ABUSE_DB_PATH-wal" \
+    "$ABUSE_DB_PATH-shm" \
+    "$db_dir/metrics-outbox.db" \
+    "$db_dir/metrics-outbox.db-wal" \
+    "$db_dir/metrics-outbox.db-shm"; do
+    if [ -f "$db_file" ] && [ ! -L "$db_file" ]; then
+        chmod 0600 "$db_file" || log WARNING entrypoint "could not set mode 0600 on $db_file; the database may be refused"
+    fi
+done
 
 # Track child PIDs so a container stop signal (TERM/INT) reaches the main run,
 # both helper loops, and any in-progress sleep — otherwise the foreground job

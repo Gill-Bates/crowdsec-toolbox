@@ -17,6 +17,7 @@ import shutil
 import signal
 import smtplib
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2050,6 +2051,60 @@ class EntrypointHardeningTest(_EntrypointSandbox, unittest.TestCase):
         result = self._run_entrypoint({}, prepare=readonly_db)
         self.assertEqual(result.returncode, 1)
         self.assertIn("database file", result.stderr)
+
+    def test_entrypoint_chmods_db_outbox_and_sidecars_to_0600(self):
+        names = (
+            "abuse_alerts.db",
+            "abuse_alerts.db-wal",
+            "abuse_alerts.db-shm",
+            "metrics-outbox.db",
+            "metrics-outbox.db-wal",
+            "metrics-outbox.db-shm",
+        )
+        stubs = {
+            "id": _STUB_ID,
+            "python": "#!/bin/sh\nexit 0\n",
+            "sleep": "#!/bin/sh\nexit 77\n",
+        }
+        with tempfile.TemporaryDirectory(prefix="entrypoint-chmod-") as temp_dir:
+            root = Path(temp_dir)
+            script, data_dir, _runtime_dir, stub_bin = self._sandbox_entrypoint(root, stubs)
+            for name in names:
+                path = data_dir / name
+                path.write_text("", encoding="utf-8")
+                path.chmod(0o644)
+            env = {
+                **os.environ,
+                "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "SMTP_SERVER": "smtp.example.net",
+                "RUN_ONCE": "true",
+                "ABUSE_DB_PATH": str(data_dir / "abuse_alerts.db"),
+                "GEOIP_DIR": str(root / "geoip"),
+            }
+            proc = self._spawn_entrypoint(script, env)
+            proc.communicate(timeout=3)
+            self.assertEqual(proc.returncode, 0)
+            for name in names:
+                with self.subTest(case="regular", file=name):
+                    self.assertEqual(stat.S_IMODE((data_dir / name).stat().st_mode), 0o600)
+
+            target = root / "symlink-target.db"
+            target.write_text("", encoding="utf-8")
+            target.chmod(0o644)
+            link = data_dir / "metrics-outbox.db-wal"
+            link.unlink()
+            link.symlink_to(target)
+            for name in names:
+                if name != "metrics-outbox.db-wal":
+                    (data_dir / name).chmod(0o644)
+            proc = self._spawn_entrypoint(script, env)
+            proc.communicate(timeout=3)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+            for name in names:
+                if name != "metrics-outbox.db-wal":
+                    with self.subTest(case="with_symlink", file=name):
+                        self.assertEqual(stat.S_IMODE((data_dir / name).stat().st_mode), 0o600)
 
     def test_entrypoint_does_not_duplicate_successful_heartbeat_logs(self):
         content = _ENTRYPOINT.read_text(encoding="utf-8")
