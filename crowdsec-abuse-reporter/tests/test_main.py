@@ -833,9 +833,9 @@ class AutoWhitelistTest(unittest.TestCase):
             ("print_config_info", {}),
             ("print_warning", {}),
         ):
-            mock = patch.object(autowhitelist, target, **kwargs).start()
-            self.addCleanup(patch.stopall)
-            setattr(self, target, mock)
+            patcher = patch.object(autowhitelist, target, **kwargs)
+            setattr(self, target, patcher.start())
+            self.addCleanup(patcher.stop)
 
     def _lookup(self, ip):
         self.lookups.append(ip)
